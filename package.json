@@ -1,7 +1,7 @@
 {
   "name": "opencode-zcode-auth",
-  "version": "0.1.55",
-  "description": "OpenCode / magpie provider plugin for ZCode (Z.ai + BigModel GLM Coding Plan): signs in like ZCode 3.18.2, reads the 3.18 app's v2 credential store, claims the gift plans ZCode advertises — solving the Aliyun captcha a guarded claim asks for — and says what an empty account means",
+  "version": "0.2.0",
+  "description": "OpenCode provider plugin: signs in to Z.ai's or BigModel's (智谱) GLM Coding Plan as ZCode does, including team seats and ZCode's Start Plan, and claims its gift plans daily",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -12,8 +12,7 @@
     "opencode.mjs",
     "opencode2.mjs",
     "prompt.mjs",
-    "README.md",
-    "page"
+    "README.md"
   ],
   "keywords": [
     "opencode",
@@ -31,17 +30,6 @@
     "url": "git+https://github.com/player462/opencode-zcode-auth.git"
   },
   "magpie": {
-    "maxConcurrency": 3,
-    "maxAccounts": 2,
-    "page": {
-      "title": "ZCode gifts",
-      "titles": {
-        "zh": "ZCode 礼包",
-        "zh-TW": "ZCode 禮包",
-        "ja": "ZCode ギフト",
-        "de": "ZCode-Geschenke"
-      },
-      "file": "page/index.html"
-    }
+    "maxConcurrency": 3
   }
 }

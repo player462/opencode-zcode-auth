@@ -16,9 +16,17 @@
 // `refresh` the rest of it as JSON (site, base, key, jwt, team project,
 // plan, device id), `accountId` the account's email.
 
+//
+// This fork (player462/opencode-zcode-auth) adds four things upstream 0.1.74
+// leaves out: a guarded claim's Aliyun captcha is solved hands-free
+// (attest.mjs, said as it goes, per account and per plan), tools for any
+// agent to list and claim every account's gifts, a sign-in that keeps an
+// account holding an unclaimed gift but no plan, and a per-plan why that
+// says what went wrong.
 import { createDecipheriv, createHash } from "node:crypto"
-import { spawnSync } from "node:child_process"
+import { execFileSync, execSync } from "node:child_process"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { createRequire } from "node:module"
 import { arch, homedir, release, userInfo } from "node:os"
 import { isAbsolute, join } from "node:path"
 import PROMPT from "./prompt.mjs"
@@ -33,12 +41,6 @@ const BIGMODEL_API = "https://bigmodel.cn" // BigModel's business API, where ZCo
 const ZAI_BASE = "https://api.z.ai/api/anthropic"
 const BIGMODEL_BASE = "https://open.bigmodel.cn/api/anthropic"
 const START_BASE = ZCODE + "/api/v1/zcode-plan/anthropic"
-// APP_VERSION is the ZCode this signs in and asks as, on every call. ZCode
-// gates by it: its marketing feed answers empty to an older one (#678),
-// and its Start Plan balance "judges capability by the real app_version"
-// (zaiStartPlanBilling.ts in zai-org/ZCode@a9fe401, 3.17.2).
-const APP_VERSION = "3.17.2"
-const UA = "ZCode/" + APP_VERSION
 
 // ZCode's models before its config is read; the Start Plan has all but GLM-5.3.
 const MODELS = [
@@ -57,26 +59,7 @@ const siteOf = (s) => (s === "bigmodel" ? "bigmodel" : "zai")
 
 const platform = () => `${process.platform}-${process.arch}` // darwin-arm64, win32-x64, linux-x64, as ZCode names them
 const uuid = () => crypto.randomUUID()
-// ownDevice is the machine id ZCode itself keeps: the app writes it to
-// telemetry-state.json (3.16) or onboarding-record.json, and sends it as
-// X-Device-Mid on every call. Reading it, rather than minting one per
-// process, is what makes this plugin's calls carry the same device as the
-// app's — a fresh id on every start is a device ZCode has never seen.
-// Resolved lazily: zcodeDir reads setting.json, and this runs at module
-// load, before the helpers below are initialised.
-let deviceCache = ""
-function ownDevice() {
-  if (deviceCache) return deviceCache
-  for (const name of ["telemetry-state.json", "onboarding-record.json"]) {
-    try {
-      const d = readJSON(join(zcodeDir(), name))?.deviceMid
-      const t = typeof d === "string" ? d.trim() : ""
-      if (t) return (deviceCache = t)
-    } catch {}
-  }
-  return ""
-}
-const anyDevice = ownDevice() || uuid() // X-Device-Mid for calls made signed out (the model list)
+const anyDevice = uuid() // X-Device-Mid for calls made signed out (the model list)
 // uuidOf is a version 4 shaped UUID made from a seed: the same seed gives
 // the same UUID every time
 const uuidOf = (seed) => {
@@ -117,8 +100,11 @@ async function call(method, url, { auth, body, headers, device, signal } = {}) {
   } catch {}
   const code = env?.code == null ? "" : String(env.code)
   if (!res.ok) {
-    if (env?.msg) throw new ZError(code && code !== "0" ? `${env.msg} (${res.status}, code ${code})` : `${env.msg} (${res.status})`, res.status)
-    throw new ZError(STATUS_TEXT[res.status] ?? `${res.status} ${res.statusText}`.trim(), res.status)
+    const said = env?.msg ? (code && code !== "0" ? `${env.msg} (${res.status}, code ${code})` : `${env.msg} (${res.status})`) : (STATUS_TEXT[res.status] ?? `${res.status} ${res.statusText}`.trim())
+    const err = new ZError(said, res.status)
+    err.code = Number(code) || 0 // 3002 and the like: so a caller can tell a rate limit from a failure
+    err.retryAfterMs = retryAfterMs(res) // 0 unless the reply carried a Retry-After
+    throw err
   }
   if (!env || typeof env !== "object") throw new ZError("not JSON", res.status)
   if (code && code !== "0" && code !== "200") throw new ZError(env.msg || `error ${code}`, res.status)
@@ -281,13 +267,20 @@ async function plansOf(s) {
     // Plan's 405 until the route was read again (#369)
     if (start) sure = !(s.key && r && !r.start)
   } catch {
-    // the plan list could not be read: a key account takes the dual route
-    // (start stays false, the gift is kept, a minute's ttl), so a gift
-    // refusal still replays to the coding plan rather than blacking out
-    try {
-      gift = await startPlan(s.jwt, s.device)
-      sure = false
-    } catch {}
+    // the plan list could not be read. An account the last read found with
+    // no coding plan stays on the Start Plan for the minute: the dual route
+    // would send its key to the coding plan's host, which bills a key with
+    // no plan pay-as-you-go while the free quota sits unspent (bg5eau on
+    // X). Any other key account takes the dual route (start stays false,
+    // the gift is kept, a minute's ttl), so a gift refusal still replays to
+    // the coding plan rather than blacking out
+    if (r?.start) start = true
+    else {
+      try {
+        gift = await startPlan(s.jwt, s.device)
+      } catch {}
+    }
+    sure = false
   }
   const out = { start, gift, at: Date.now(), ttl: Math.min(sure ? 600_000 : 60_000, gift?.ttl ?? 600_000) }
   routes.set(id, out)
@@ -331,6 +324,55 @@ function spentUp(text, status) {
   const code = (v) => String(v ?? "")
   const c1 = code(b.code), c2 = code(b.error?.code)
   return c1 === "1113" || c1 === "1005" || c2 === "1113" || c2 === "1005"
+}
+
+// refusedEnvelope is ZCode answering a client version it will not serve
+// (plugins#1639): a 200 whose whole body is {"code":0,"msg":"","logid":"…"} —
+// no error and no content, no frames — which magpie took for a reply that
+// did not stream and an agent took for a stream that ended without a stop
+// reason (plugins#1635). What answers a request carries content, choices or
+// data; a stream's body opens with a frame's event: line, and is no JSON.
+function refusedEnvelope(text) {
+  if (text.length > 1024) return false
+  let b
+  try {
+    b = JSON.parse(text)
+  } catch {
+    return false
+  }
+  if (!b || typeof b !== "object") return false
+  if (String(b.code ?? "") !== "0" || b.msg) return false
+  return !["data", "error", "content", "choices", "result", "usage", "parts", "candidates"].some((k) => k in b)
+}
+
+// versionRefused says that as the 400 it is: a version to settle, which
+// magpie neither rests an account for nor asks again eight times, as it did
+// a thrown error's 502 (plugins#1020). The words name both versions, so the
+// way out — update this plugin, or say the version to ask as — is in the
+// error the user sees.
+function versionRefused() {
+  const installed = installedAppVersion()
+  const message =
+    `ZCode answered this request with an empty {"code":0,"msg":""} rather than a reply: the client version asked as (${APP_VERSION}) is one it no longer serves` +
+    (installed ? `, while the client installed here is ${installed}` : `, and no ZCode client is installed here to take one from`) +
+    ". Update this plugin, or set ZCODE_APP_VERSION to the client's version, and ask again."
+  const error = { type: "invalid_request_error", message }
+  return new Response(JSON.stringify({ type: "error", error }), { status: 400, statusText: STATUS_TEXT[400], headers: { "content-type": "application/json" } })
+}
+
+// spentSaid is an answer that carries spentUp's code inside a 200, as a
+// spent bucket's can, said as the 429 it is (plugins#817: a Start Plan
+// account's GLM-5.3 out for the day answered 200 "exceed quota limit",
+// which magpie took for a reply that did not stream and rested the whole
+// account, GLM-5.3-Flash's own bucket with it), and one that carries nothing
+// at all (refusedEnvelope), said as versionRefused does. Any other answer
+// goes on as it came; a stream's body is never read here.
+async function spentSaid(res) {
+  if (res.status >= 400 || !(res.headers.get("content-type") ?? "").includes("application/json")) return res
+  const text = await res.text()
+  const status = spentUp(text, res.status) ? 429 : res.status
+  if (status === 200 && refusedEnvelope(text)) return versionRefused()
+  return new Response(text, { status, statusText: status === 429 ? "Too Many Requests" : res.statusText, headers: res.headers })
 }
 
 // ---- keys ------------------------------------------------------------------------
@@ -515,6 +557,7 @@ async function codingUsage(s) {
   const level = typeof d.level === "string" ? d.level : ""
   if (level) out.plan = "GLM Coding " + level[0].toUpperCase() + level.slice(1)
   out.windows = limitWindows(d)
+  notePlan(s.key, out.windows)
   const resets = personalResets(root, s.key)
   let subs = null
   try {
@@ -719,6 +762,48 @@ async function claimHint(s) {
   return { name: CLAIM_HINT, used: 0, aside: true, display: `${n} · ${plan}` }
 }
 
+// unclaimed names the gift plans ZCode holds for the account but has not
+// put on it (toClaim), for a -Trial pick that finds no gift: the weekend
+// plan (ZCODE WEEKEND BUILD) comes only by a claim, and the claim needs
+// the ZCode app's captcha (claimDaily posts none), so until it is
+// claimed in the app the pick's quota does not exist yet (heduian and
+// bg5eau on X, 11-14). The refusal says where the quota is rather than
+// only that there is none. Kept ten minutes per session, so an agent
+// retrying the pick doesn't read the feed each time; a read that fails
+// names none and is not kept.
+// aloneSeen is a gift-only account's balance as last read (the model list
+// reads it), kept ten minutes. A request reads no balance on its own: only
+// a model the kept balance doesn't name has it read again (aloneGift), so
+// a gift claimed since is not refused. A read that fails is not kept.
+const aloneSeen = new Map()
+const aloneNames = (s) => {
+  const c = aloneSeen.get(s.jwt)
+  return c && Date.now() - c.at < 600_000 ? giftNames(c.gift) : []
+}
+async function aloneGift(s) {
+  let gift
+  try {
+    gift = await startPlan(s.jwt, s.device)
+  } catch {
+    return null
+  }
+  aloneSeen.set(s.jwt, { at: Date.now(), gift })
+  return gift
+}
+
+const unclaimedSeen = new Map()
+async function unclaimed(s) {
+  if (!s.jwt || jwtExpired(s.jwt)) return []
+  const k = s.jwt
+  const c = unclaimedSeen.get(k)
+  if (c && Date.now() - c.at < 600_000) return c.names
+  const got = await toClaim(s).catch(() => null)
+  if (!got || got.unread.length) return []
+  const names = uniqueModels(got.plans.map((p) => first(p.name, p.plan_id)).filter(Boolean))
+  unclaimedSeen.set(k, { at: Date.now(), names })
+  return names
+}
+
 // ---- the daily claim ---------------------------------------------------------------
 
 // CLAIMED_ALREADY is /billing/claim's body code for a plan the account
@@ -736,47 +821,91 @@ const CAPTCHA = 3007
 // 1004 under 3.16.3's header, and four of them claimed with code 0 under
 // 3.17.2's, one night, with nothing else changed).
 const NOT_ELIGIBLE = 1004
+// RATE_LIMITED is Z.ai's "请求过于频繁" body code, its answer (with HTTP
+// 429) to a client that asked too often. #503 (MiniFullC, 11-04) read 180
+// "gift plans to claim: Too Many Requests" over four days at magpie's
+// 30-minute retry, so asking again the same half hour keeps the limit on.
+// magpie asks a failed again once retryAfter() has passed, whatever the
+// answer's `until` says (the contract reads `until` as when an answer
+// stops standing, not as the earliest time to ask again), so the account
+// is held here instead: while the wait lasts, claimDaily answers the same
+// failed again, `until` and all, and asks ZCode nothing. A Retry-After
+// ZCode sent is honored up to RATE_LIMIT_MAX_MS; without one the
+// account's own wait doubles from RECHECK_MS, and a read that comes
+// through forgets it.
+const RATE_LIMITED = 3002
+const RATE_LIMIT_MAX_MS = 6 * 60 * 60_000
+const rateWait = new Map() // s.key -> { ms, until, message }: the hold this account is under
+// resetRateWait is for tests: it forgets the holds, and with `expire` it
+// back-dates them, standing where the wait has passed. The plugin itself
+// forgets a hold by reading through or by waiting it out, never by calling
+// this.
+export function resetRateWait(expire = false) {
+  if (!expire) {
+    rateWait.clear()
+    return
+  }
+  for (const [k, h] of rateWait) rateWait.set(k, { ...h, until: new Date(Date.now() - 1).toISOString() })
+}
+// holdKey names the account a wait belongs to. stateOf gives key: "" to a
+// sign-in that has a jwt and no API key — the Start-Plan-only sign-ins
+// that claim gift plans, #503's case — so the key alone would put every
+// one of them under a single hold, and one account's 429 would answer for
+// all of them. The jwt tells them apart; a renewed token starting its own
+// wait is fine.
+const holdKey = (s) => s.key || s.jwt
+// retryAfterMs is a Retry-After header, in seconds or as an HTTP date, in
+// ms; 0 when there is none or it doesn't read.
+function retryAfterMs(res) {
+  const v = first(res?.headers?.get?.("retry-after"))
+  if (!v) return 0
+  const secs = Number(v)
+  if (Number.isFinite(secs) && secs > 0) return secs * 1000
+  const at = Date.parse(v)
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0
+}
+// noteRateLimit remembers the wait this account is under, with the failed
+// that wait answers with, and says when it ends: a Retry-After ZCode sent
+// is taken as it is, up to the cap; without one the wait doubles from
+// RECHECK_MS (and never falls below it), so a client ZCode keeps turning
+// away asks less and less.
+function noteRateLimit(key, saidMs, message) {
+  const last = rateWait.get(key)?.ms ?? 0
+  const want = saidMs > 0 ? saidMs : Math.max(RECHECK_MS, last * 2)
+  const ms = Math.min(RATE_LIMIT_MAX_MS, want)
+  const until = new Date(Date.now() + ms).toISOString()
+  rateWait.set(key, { ms, until, message })
+  return until
+}
 const CAPTCHA_WORDS = /captcha/i
 
-// captchaConfig is ZCode's Aliyun captcha scene, as
-// GET /api/v1/client/configs gives it ({enabled, prefix, region, sceneId}).
-// The scene is read from the server rather than hard-coded, so a rotation
-// of it needs no release. A page solves it with the traceless check; the
-// scene is what it needs to start.
-async function captchaConfig() {
-  const d = await call("GET", `${ZCODE}/api/v1/client/configs?app_version=${APP_VERSION}&platform=${platform()}`, { headers: { "User-Agent": UA } })
-  const c = d?.configs?.captcha
-  if (!c || typeof c !== "object") return null
-  const sceneId = typeof c.sceneId === "string" ? c.sceneId.trim() : ""
-  if (c.enabled !== true || !sceneId) return null
-  return { enabled: true, sceneId, prefix: first(typeof c.prefix === "string" ? c.prefix : "", "no8xfe"), region: first(typeof c.region === "string" ? c.region : "", "cn") }
+// claimNeedsCaptcha says whether ZCode's claims want its security check
+// now, from what client/configs says: its captcha (Aliyun's, which the
+// ZCode app passes before every claim, invisibly as a rule, and sends as
+// X-Aliyun-Captcha-Verify-Param, 3.17.2's requestVerificationClaimHeaders)
+// switched on. No captcha in the configs is no check, as the app reads it
+// (readRequestVerificationConfig gives null, and the claim goes without
+// the header); one that isn't an object is unknown, null.
+// skip_model_request is the same check for Start Plan requests, which it
+// spares (true on 11-07); it is not read here.
+function claimNeedsCaptcha(c) {
+  const k = c?.configs?.captcha
+  if (k == null) return false
+  if (typeof k !== "object" || Array.isArray(k)) return null
+  return k.enabled !== false
 }
 
-// attestation is the Aliyun captcha answer a renderer got for this
-// account: the scene's traceless check (startTracelessVerification)
-// answers a captchaVerifyParam with no interaction, and the claim sends it
-// as X-Aliyun-Captcha-Verify-Param. magpie's page sandbox has no network of
-// its own, so a page asks the window for it and the window asks here. Kept
-// per account for a couple of minutes; a claim that still says captcha
-// drops it, so the next attempt gets a fresh one.
-const ATTEST_TTL = 120_000
-const attestations = new Map()
-const attestKey = (s) => String(s.jwt ?? "")
-function putAttestation(s, a) {
-  const param = typeof a?.param === "string" ? a.param.trim() : ""
-  if (!param) return false
-  attestations.set(attestKey(s), { param, region: first(typeof a?.region === "string" ? a.region : "", ""), at: Date.now() })
-  return true
+// captchaScene is the Aliyun scene a guarded claim's proof is made with,
+// as client/configs names it (this fork): the solver's inputs. null when
+// ZCode's captcha is off or the scene isn't named.
+function captchaScene(c) {
+  const k = c?.configs?.captcha
+  if (!k || typeof k !== "object" || k.enabled === false) return null
+  const sceneId = typeof k.sceneId === "string" ? k.sceneId.trim() : ""
+  if (!sceneId) return null
+  return { sceneId, prefix: first(typeof k.prefix === "string" ? k.prefix : "", "no8xfe"), region: first(typeof k.region === "string" ? k.region : "", "cn") }
 }
-function getAttestation(s) {
-  const a = attestations.get(attestKey(s))
-  if (!a) return null
-  if (Date.now() - a.at > ATTEST_TTL) {
-    attestations.delete(attestKey(s))
-    return null
-  }
-  return a
-}
+const CAPTCHA_CLAIM = "claim it in the ZCode app: ZCode asks its security check before a claim, which only the app passes, so the daily check-in leaves it to the app"
 
 // The marketing feed and the claim are gated on the client's version:
 // under an older version's header the feed answers empty (11-03, #678:
@@ -792,17 +921,18 @@ const marketingHeaders = () => ({ "X-ZCode-App-Version": APP_VERSION, "X-Platfor
 // has a real code 0 reply, "Plan claimed successfully.").
 async function claimOne(s, planID, attestation) {
   let res, text
-  const h = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": UA, Authorization: "Bearer " + s.jwt, "X-Device-Mid": s.device || anyDevice, ...marketingHeaders() }
+  const headers = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": UA, Authorization: "Bearer " + s.jwt, "X-Device-Mid": s.device || anyDevice, ...marketingHeaders() }
   // the attestation a page's traceless check produced, when it is had: a
-  // guarded claim is refused with 3007 without it
+  // guarded claim is refused 3007 without it (this fork; the param is
+  // single-use and is dropped by the caller whatever the outcome)
   if (attestation?.param) {
-    h["X-Aliyun-Captcha-Verify-Param"] = attestation.param
-    if (attestation.region) h["X-Aliyun-Captcha-Verify-Region"] = attestation.region
+    headers["X-Aliyun-Captcha-Verify-Param"] = attestation.param
+    if (attestation.region) headers["X-Aliyun-Captcha-Verify-Region"] = attestation.region
   }
   try {
     res = await fetch(`${ZCODE}/api/v1/zcode-plan/billing/claim`, {
       method: "POST",
-      headers: h,
+      headers,
       body: JSON.stringify({ plan_id: planID }),
     })
     text = await res.text()
@@ -817,8 +947,10 @@ async function claimOne(s, planID, attestation) {
   const msg = typeof env?.msg === "string" ? env.msg : ""
   // the sentence the app shows its user rides beside the code ("The claim
   // quota for this plan has run out." on a 1005, 11-14): the why says it,
-  // not the bare vendor code
+  // not the bare vendor code (this fork)
   const said = first(typeof env?.data?.message === "string" ? env.data.message : "", msg)
+  // a rate limit is no claim: it is said as one, and carries how long to wait
+  if (res.status === 429 || code === RATE_LIMITED) return { outcome: "failed", why: `${said || msg || STATUS_TEXT[429]} (HTTP ${res.status}${Number.isFinite(code) ? `, code ${code}` : ""})`, rate: retryAfterMs(res) }
   if (code === CAPTCHA || CAPTCHA_WORDS.test(msg)) return { outcome: "captcha", why: said || msg || `code ${code}` }
   if (code === CLAIMED_ALREADY) return { outcome: "done" }
   if (code === NOT_ELIGIBLE) return { outcome: "ineligible", why: said || msg || `code ${code}` }
@@ -901,32 +1033,58 @@ async function toClaim(s) {
     d = await call("GET", `${ZCODE}${TOUCH}?seq=${touchSeq++}`, { auth: "Bearer " + s.jwt, device: s.device, headers: marketingHeaders() })
   } catch (e) {
     unread.push(`gift plans to claim: ${e?.message ?? String(e)}`)
-    return { plans, unread }
+    // rate is the ms ZCode asked to wait (0 when it sent no Retry-After),
+    // null when this was not a rate limit at all
+    return { plans, unread, rate: e?.status === 429 || e?.code === RATE_LIMITED ? (e.retryAfterMs || 0) : null }
   }
   const got = touchPlans(d)
   if (!got) unread.push("gift plans to claim: the plan list doesn't read")
   else got.forEach(add)
-  return { plans, unread }
+  return { plans, unread, rate: null }
 }
 
-// RECHECK is how long an "nothing to claim" stands before magpie's loop
-// asks again: ZCode drops gift plans into the feed during the day (a
-// weekend banner, say) on its own schedule, and the day's ask
-// may have run hours before, so an inactive settled for the day lets a
-// plan sit unclaimed past its short life (the weekend plan of
-// testdata/touch-1030-wk.json starts 19:00 Beijing). `until` wakes the
-// loop again in half an hour, and it asks again all day while neither
-// list names a plan — two GETs and no claim posted. The other settled
-// answers stand for the day: a claimed plan leaves the feed, so asking
-// a claimed account again half an hour later finds nothing and flips
-// its card from "Checked in today" to "No check-in event now"; a
-// captcha plan re-asked makes ZCode demand its captcha again each time,
-// and a done plan re-asked posts a claim it already answered 1003. The
-// same shape as Qoder's campaign that opens mid-day, asked again on
-// magpie's side there (yetone/magpie#2696). A failed needs no until:
-// magpie asks a failed again after 30 minutes of its own.
+// RECHECK is how long an answer that leaves the day open stands before
+// magpie's loop asks again: ZCode drops gift plans into the feed during
+// the day on its own schedule (the weekend plan of
+// testdata/touch-1030-wk.json starts 19:00 Beijing; @aaron0x10 on X,
+// 11-22: a second one follows at 19:30), and the day's ask may have run
+// hours before, so an answer settled for the day lets a plan sit
+// unclaimed past its short life. `until` wakes the loop again in half an
+// hour, and it asks again all day — one GET each time. That holds after a
+// claim too (claimed, done): the recheck posts only plans this account
+// has no answer for today (dayAnswers), so a plan claimed, answered 1003
+// or held for the captcha is never posted again, and one that has left
+// the feed is still the day's claim — answered done, so the card keeps
+// "Checked in today" instead of flipping to "No check-in event now". A
+// captcha needs no until: magpie leaves it for the day, as it waits on
+// the user. A failed needs none either: magpie asks a failed again after
+// 30 minutes of its own. The same shape as Qoder's campaign that opens
+// mid-day, asked again on magpie's side there (yetone/magpie#2696).
 const RECHECK_MS = 30 * 60_000
 const recheck = () => new Date(Date.now() + RECHECK_MS).toISOString()
+
+// dayAnswers is what each account's plans answered today (Beijing):
+// holdKey -> { day, plans: Map(plan_id -> { name, outcome }) }, for the
+// answers that settle a plan for the day — claimed, done (1003) and
+// captcha (3007). A recheck posts only plans not in it, so none of those
+// is asked again; an ineligible or failed one is not kept, and is asked
+// again. It lives in this process's memory: a magpie restart forgets it,
+// and the next check-in posts a plan still in the feed once more (1003,
+// done, as before).
+const dayAnswers = new Map()
+const SETTLES = new Set(["claimed", "done", "captcha"])
+const uniq = (xs) => [...new Set(xs)]
+const beijingDay = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+function answersToday(s) {
+  const k = holdKey(s), day = beijingDay()
+  let a = dayAnswers.get(k)
+  if (!a || a.day !== day) dayAnswers.set(k, (a = { day, plans: new Map() }))
+  return a.plans
+}
+// resetDayAnswers is for tests: it forgets every account's answers today.
+export function resetDayAnswers() {
+  dayAnswers.clear()
+}
 
 // claimDaily claims every gift plan ZCode offers the account (#503:
 // toClaim, the app's banners and its preview), as auth.checkin's answer:
@@ -935,50 +1093,108 @@ const recheck = () => new Date(Date.now() + RECHECK_MS).toISOString()
 // captcha for one (it is claimed in the ZCode app), ineligible when
 // ZCode is not offering one at that moment (code 1004, read again later
 // in the day), failed when a list
-// or a claim can't be read. A failed one is asked again later in the
-// day, when a plan claimed now answers 1003. An inactive stands only
-// until RECHECK_MS from now, so a plan dropped into the feed later in
-// the day is still claimed; the other settled answers stand for the day
+// or a claim can't be read. A rate-limited read (HTTP 429, or code 3002)
+// is not asked again either: the account is held here until the wait ends
+// (a Retry-After ZCode sent, else the account's own wait doubling from
+// RECHECK_MS, out to RATE_LIMIT_MAX_MS — see RATE_LIMITED), and every ask
+// inside the wait answers the failed it already gave, without a request.
+// The hold belongs to one account (`s.key || s.jwt`) and lives in this
+// process's memory alone: a magpie restart forgets it. magpie from
+// v0.1.3165 honors a failed's `until` itself; older versions wait for
+// this hold, which is why it stays.
+// A failed one is asked again later in the
+// day. An inactive, ineligible, claimed or done stands only until
+// RECHECK_MS from now, so a plan dropped into the feed later in the day
+// is still claimed; a plan answered today (dayAnswers) is not posted
+// again, and after the day's claim an ask that finds nothing new is done
 // (see RECHECK).
 // Nothing here marks the account: a failed claim keeps its sign-in.
-async function claimDaily(s) {
+async function claimDaily(s, client) {
   if (!s?.jwt) return { outcome: "ineligible", message: "ZCode's gift plans are claimed with a ZCode sign-in; this account has none" }
   if (jwtExpired(s.jwt)) return { outcome: "failed", message: EXPIRED }
-  const { plans, unread } = await toClaim(s)
-  if (!plans.length && unread.length) return { outcome: "failed", message: unread.join("; ") }
-  if (!plans.length) return { outcome: "inactive", message: "no ZCode gift plan to claim", until: recheck() }
+  // a rate limit this account is still under: the same failed again, and
+  // not one request (magpie asks a failed again after 30 minutes of its
+  // own, so holding it is the plugin's job — see RATE_LIMITED)
+  const held = rateWait.get(holdKey(s))
+  if (held && Date.now() < Date.parse(held.until)) return { outcome: "failed", message: held.message, until: held.until }
+  const { plans, unread, rate = null } = await toClaim(s)
+  // a rate-limited read: held here until the wait is over
+  if (rate !== null) {
+    const message = unread.join("; ") || "ZCode rate limited this account"
+    return { outcome: "failed", message, until: noteRateLimit(holdKey(s), rate, message) }
+  }
+  // the plans this account answered for already today: never posted again
+  const today = answersToday(s)
+  const checkedToday = () => [...today.values()].filter((a) => a.outcome === "claimed" || a.outcome === "done").map((a) => a.name)
+  const fresh = plans.filter((p) => !today.has(p.plan_id))
+  // the feed answered and no claim is read: the wait is over. It is not
+  // forgotten before the claims below, so a claim ZCode keeps limiting
+  // waits longer each time (see noteRateLimit)
+  if (!fresh.length) {
+    rateWait.delete(holdKey(s))
+    if (unread.length) return { outcome: "failed", message: unread.join("; ") }
+    // nothing new since the day's claim: still checked in today, and
+    // looked at again half an hour out (see RECHECK)
+    const had = checkedToday()
+    if (had.length) return { outcome: "done", message: `already claimed: ${uniq(had).join(", ")}`, until: recheck() }
+    // only plans held for the captcha, still listed: named again, not posted
+    if (plans.length) return { outcome: "captcha", message: plans.map((p) => `${p.name}: claim it in the ZCode app (${today.get(p.plan_id).why})`).join("; ") }
+    return { outcome: "inactive", message: "no ZCode gift plan to claim", until: recheck() }
+  }
+  // ZCode's claim is guarded by its Aliyun security check: the app passes
+  // it invisibly before each claim and sends the proof in a header. This
+  // fork makes that proof the way the app's renderer does — the scene's
+  // traceless check runs in a real browser (attest.mjs, no account data in
+  // it) and the claim goes out with X-Aliyun-Captcha-Verify-Param, measured
+  // passing on 11-07 and 11-14. Upstream leaves guarded claims to the app;
+  // ZCODE_ATTEST=off keeps that behaviour here, and a solver that fails
+  // falls back to it (the plans are named, to claim in the ZCode app).
+  let guarded, scene
+  try {
+    const c = await clientConfigs()
+    guarded = claimNeedsCaptcha(c)
+    if (guarded) scene = captchaScene(c)
+  } catch (e) {
+    guarded = null
+    unread.push(`ZCode's client config: ${e?.message ?? String(e)}`)
+  }
+  if (guarded !== false && (guarded === null || process.env.ZCODE_ATTEST === "off")) {
+    rateWait.delete(holdKey(s))
+    if (guarded === null) return { outcome: "failed", message: [...fresh.map((p) => `${p.name}: not claimed, ZCode's security check for claims can't be read`), ...unread].join("; ") }
+    return { outcome: "captcha", message: fresh.map((p) => `${p.name}: ${CAPTCHA_CLAIM}`).join("; ") }
+  }
   const got = []
-  // the attestation a page solved this account's captcha into, when it is
-  // had: a guarded claim is refused with 3007 without one. When none is
-  // had and the first claim says captcha, the scene's traceless check is
-  // solved right here (attest.mjs, the way the app's renderer does it) and
-  // the claim is asked once more with the fresh param — measured passing on
-  // 11-07; the param is single-use, so every claim gets its own.
-  let att = getAttestation(s)
-  let solver = null
-  for (const p of plans) {
-    let r = await claimOne(s, p.plan_id, att)
-    if (r.outcome === "captcha" && att) {
-      // the param was missing or no longer good: drop it, so a fresh one is
-      // made rather than the same stale param twice
-      attestations.delete(attestKey(s))
-      att = null
-    }
-    if (r.outcome === "captcha" && !att && process.env.ZCODE_ATTEST !== "off" && solver === null) {
-      // solve the scene here, once per claim run, and spend it on the plan
-      // that asked for it
-      const scene = await captchaConfig().catch(() => null)
-      solver = scene ? await solveCaptcha(scene) : { error: "no captcha scene" }
-      if (solver.param) {
-        putAttestation(s, solver)
-        r = await claimOne(s, p.plan_id, solver)
-        if (r.outcome === "captcha") attestations.delete(attestKey(s))
+  // the param is single-use: one per plan, made on the first 3007. Each
+  // solve is said as it goes (this fork): the reader sees which account and
+  // plan the browser check is running for, not a silent pause. Named by the
+  // sign-in's own email/user, else the jwt's first block.
+  const label = s.user || s.email || s.uid || String(s.jwt ?? "").slice(0, 12) || "account"
+  const say = (line) => {
+    const line2 = `[${label}] ${line}`
+    try {
+      client?.app?.log?.({ body: { service: "zcode-gifts", level: "info", message: line2 } })
+    } catch {}
+    console.log(`[zcode-gifts] ${line2}`)
+  }
+  for (const p of fresh) {
+    let g = { name: p.name, ...(await claimOne(s, p.plan_id)) }
+    if (g.outcome === "captcha" && scene) {
+      // the claim wants the proof: solve the scene for this account and
+      // spend it here. A scene that can't be had (configs says the captcha
+      // is off, yet the claim answered 3007) leaves the answer as upstream
+      // wrote it.
+      say(`${p.name}: ZCode's security check — running the traceless check in a browser…`)
+      const solved = await solveCaptcha(scene)
+      if (solved.param) {
+        say(`${p.name}: check passed, claiming…`)
+        g = { name: p.name, ...(await claimOne(s, p.plan_id, solved)) }
+        say(`${p.name}: ${g.outcome}${g.why ? ` (${g.why})` : ""}`)
+      } else {
+        say(`${p.name}: the solver failed (${solved.error ?? "unknown"}) — the plan is left for the ZCode app`)
       }
     }
-    // the param is single-use: spent (claimed) or refused (captcha), it is
-    // no good to the next claim, which makes a fresh one
-    if ((r.outcome === "claimed" || r.outcome === "captcha") && (att || solver?.param)) attestations.delete(attestKey(s))
-    got.push({ name: p.name, ...r })
+    if (SETTLES.has(g.outcome)) today.set(p.plan_id, { name: p.name, outcome: g.outcome, why: g.why })
+    got.push(g)
   }
   const named = (o) => got.filter((g) => g.outcome === o).map((g) => g.name)
   const claimed = named("claimed")
@@ -991,15 +1207,23 @@ async function claimDaily(s) {
   ].filter(Boolean).join("; ")
   // a plan claimed now is used by the next request, not ten minutes on
   if (claimed.length) routes.delete(s.key + "\0" + s.jwt)
+  // a claim ZCode rate limited: the plan may still be there, later
+  const limitedClaim = got.find((g) => g.rate !== undefined)
+  if (limitedClaim) return { outcome: "failed", message: said, until: noteRateLimit(holdKey(s), limitedClaim.rate, said) }
+  rateWait.delete(holdKey(s)) // nothing in this check-in was rate limited: the wait is over
   // a list that didn't read may hold a plan not claimed: asked again
   if (unread.length || got.some((g) => g.outcome === "failed")) return { outcome: "failed", message: said }
   if (got.some((g) => g.outcome === "captcha")) return { outcome: "captcha", message: said }
-  if (claimed.length) return { outcome: "claimed", message: said }
+  // claimed and done keep looking for the day's later plans (see RECHECK)
+  if (claimed.length) return { outcome: "claimed", message: said, until: recheck() }
+  const had = checkedToday()
+  const notOffered = got.filter((g) => g.outcome === "ineligible").map((g) => `${g.name}: ${g.why}`)
   // a plan not offered now can be offered later in the day (11-04: an
   // account's GLOBAL BUILD banner showed 28 minutes after it signed in),
-  // so an ineligible is read again half an hour out, as an inactive is
-  if (got.some((g) => g.outcome === "ineligible")) return { outcome: "ineligible", message: said, until: recheck() }
-  return { outcome: "done", message: `already claimed: ${named("done").join(", ")}` }
+  // so an ineligible is read again half an hour out, as an inactive is;
+  // after the day's claim the card stays checked in
+  if (!had.length) return { outcome: "ineligible", message: said, until: recheck() }
+  return { outcome: "done", message: [`already claimed: ${uniq(had).join(", ")}`, ...notOffered].join("; "), until: recheck() }
 }
 
 // GIFT_SIGN_IN is the card's line for an account whose gift plans can't
@@ -1011,7 +1235,12 @@ async function claimDaily(s) {
 // translate it; why goes in the display. Set aside: it stops nothing.
 const GIFT_SIGN_IN = "ZCode gift plans (-Trial models) need ZCode's sign-in"
 function giftSignIn(s, key) {
-  if (!s.jwt) return { name: GIFT_SIGN_IN, used: 0, aside: true, display: key ? "not read with an API key: add the account with a ZCode sign-in" : "this sign-in has no ZCode session: sign in again" }
+  if (!s.jwt) {
+    if (key) return { name: GIFT_SIGN_IN, used: 0, aside: true, display: "not read with an API key: add the account with a ZCode sign-in" }
+    if (s.source === "zcode" && ownStoreLocked()) return { name: GIFT_SIGN_IN, used: 0, aside: true, display: LOCKED_SIGN_IN }
+    if (s.source === "zcode" && ownStoreUnreadable()) return { name: GIFT_SIGN_IN, used: 0, aside: true, display: UNREADABLE_SIGN_IN }
+    return { name: GIFT_SIGN_IN, used: 0, aside: true, display: "this sign-in has no ZCode session: sign in again" }
+  }
   if (jwtExpired(s.jwt)) return { name: GIFT_SIGN_IN, used: 0, aside: true, display: "ZCode's sign-in has expired: sign in again" }
   return null
 }
@@ -1173,6 +1402,7 @@ async function teamUsage(s, key) {
   const headers = teamHeaders(s.base, s.org, s.project)
   const d = (await call("GET", root + "/api/monitor/usage/quota/limit?type=2", { auth: key, headers })) ?? {}
   const out = { windows: limitWindows(d) }
+  notePlan(key, out.windows)
   if (!s.token) return out
   const resets = teamResets(root, s.token, headers)
   try {
@@ -1211,6 +1441,7 @@ async function personalResets(root, key) {
 // hours and of the week, of which only those still available count (one
 // run out stays listed a week, available false), each with its own end
 // (each, soonest first, one with no end last) and the soonest as until.
+// One whose end has passed is not counted, whatever its flag says.
 // null when the list can't be read, so no count is shown rather than 0,
 // and when it holds none.
 async function resetsOf(url, auth, headers) {
@@ -1226,8 +1457,11 @@ async function resetsOf(url, auth, headers) {
     let n = 0
     for (const x of Array.isArray(rs) ? rs : []) {
       if (x?.available !== true) continue
-      n++
       const t = when(x.expireTime)
+      // a reset past its end is no reset: the list can still flag it
+      // available, and the vendor's page puts it among the expired
+      if (t && t <= Date.now()) continue
+      n++
       if (t && (!until || t < until)) until = t
       each.push(t ? { until: new Date(t).toISOString(), window } : { window })
     }
@@ -1380,7 +1614,8 @@ async function signedIn(site, token, jwt, device, onTeam = false) {
     // sign-in can hold a gift plan it has not put on the account yet (a
     // Weekend Build, the 1024 Dev Day gift, a Trust Build), and the claim
     // needs the account added here first. A valid ZCode token is the
-    // sign-in; the gift is what the account spends once checkin claims it.
+    // sign-in; the gift is what the account spends once the daily claim
+    // puts it on. (This fork; upstream throws instead.)
     if (!berr && !jwtExpired(jwt)) {
       let claimable = []
       try {
@@ -1404,11 +1639,17 @@ async function signedIn(site, token, jwt, device, onTeam = false) {
 
 // TEAM marks a team seat's account name beside the account's own.
 const TEAM = "team"
-const who = (u) => first(String(u?.email ?? "").replace(/@phone\.local$/, ""), u?.name, u?.user_id, "ZCode")
+// who names the account: email first, then the names the sites give; 3.18's
+// own user_info keeps id/username/displayName alone (patched).
+const who = (u) =>
+  first(String(u?.email ?? "").replace(/@phone\.local$/, ""), u?.name, u?.user_id, u?.displayName, u?.username, u?.id, "ZCode")
 // uidOf is the account's user id, kept beside its name: magpie tells two
 // accounts of one name apart by it, a name being no one's own (wakkana on
-// Discord, WorkBuddy's)
-const uidOf = (u) => (u?.user_id === undefined || u?.user_id === null ? "" : String(u.user_id).trim())
+// Discord, WorkBuddy's); 3.18's own user_info names it id (patched).
+const uidOf = (u) => {
+  const id = u?.user_id ?? u?.id
+  return id === undefined || id === null ? "" : String(id).trim()
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // authorize opens ZCode's sign-in flow on site; its callback polls it.
@@ -1450,6 +1691,7 @@ async function authorize(site, log, onTeam = false) {
           continue // a hiccup: ask again
         }
         const token = site === "bigmodel" ? first(got.bigmodel?.access_token, got.bigmodel?.accessToken) : first(got.zai?.access_token)
+        if (got.status === "ready" && !token) return fail(`${SITES[site].name} sign-in: the poll answered ready without an OAuth access token; sign in again`)
         if (got.status === "pending" || !got.status) continue
         if (got.status === "failed") return fail(`the sign-in was declined on ${SITES[site].name}`)
         if (got.status !== "ready" || !token) return fail("ZCode sign-in: unexpected answer " + got.status)
@@ -1476,11 +1718,13 @@ async function authorize(site, log, onTeam = false) {
 
 // ---- ZCode's own sign-in ------------------------------------------------------------
 // ZCode keeps its sign-in in ~/.zcode/v2/credentials.json, each value
-// encrypted (AES-256-GCM, "enc:v1:<iv>.<tag>.<data>") with a key made from
-// the machine's user; ~/.zcode/v2/setting.json says whether it is on a
-// team's plan. An account signed in "as ZCode" reads them for every
-// request, so it follows ZCode's own sign-in, its renewed session and its
-// switches between plans, as magpie's built-in did (zcode.go zcodeOwn).
+// encrypted AES-256-GCM: through 3.17 as "enc:v1:<iv>.<tag>.<data>" with a
+// key made from the machine's user, from 3.18 as "enc:v2:…" with a key
+// kept in the system's own credential store (how, below); ~/.zcode/v2/
+// setting.json says whether it is on a team's plan. An account signed in
+// "as ZCode" reads them for every request, so it follows ZCode's own
+// sign-in, its renewed session and its switches between plans, as
+// magpie's built-in did (zcode.go zcodeOwn).
 //
 // ZCode 3.14 can move its data (数据存储路径, "data storage path"): it copies
 // ~/.zcode/v2 to <folder>/.zcode/v2, all but setting.json, and from its next
@@ -1504,6 +1748,67 @@ function dataIn() {
 // zcodeDir is where ZCode keeps credentials.json and runtime/provider.
 const zcodeDir = () => join(dataIn(), ".zcode", "v2")
 
+// ---- the version asked as (plugins#1639) ---------------------------------------------
+// APP_VERSION is the ZCode this signs in and asks as, on every call. ZCode
+// gates by it: its marketing feed answers empty to an older one (#678), and
+// its Start Plan balance "judges capability by the real app_version"
+// (zaiStartPlanBilling.ts in zai-org/ZCode@a9fe401, 3.17.2). Asked as a
+// version it has moved past, the plan's endpoint stops answering with an
+// error: it sends 200 {"code":0,"msg":"","logid":"…"} — no error, no frames —
+// which magpie took for a reply that did not stream, rested the account and
+// said 502, and an agent took for a stream that ended without a stop reason
+// (plugins#1635). So what is asked as is the version of the client installed
+// here, never one older than FALLBACK_APP_VERSION: the newest client ZCode
+// serves when this was written, which a machine with no ZCode (a server, a
+// container, an account moved over) or an old one asks as.
+//
+// Only the version: ZCode 4.0.0's engine (Resources/glm/zcode.cjs) builds a
+// Start Plan request's headers as 3.17.2's does (buildZCodeSourceHeadersFromContext
+// and buildCliZCodeSourceHeaders unchanged, the same header names), and signs
+// no Start Plan request (requiresClientRequestSigning is false for a
+// zhipu-account in start-plan, off-peak or highspeed mode), so 4.0.0 asks as
+// this plugin does with the number changed.
+const FALLBACK_APP_VERSION = "4.0.0"
+
+// SEMVER is a folder ZCode unpacks one engine into, a version of its own: it
+// keeps one per version it can fall back to, under runtime/provider.
+const SEMVER = /^\d+\.\d+\.\d+$/
+
+const dirNames = (dir) => {
+  try {
+    return readdirSync(dir)
+  } catch {
+    return []
+  }
+}
+
+const semverOrder = (a, b) => {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number))
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]
+}
+
+// installedAppVersion is the ZCode client installed here: the highest engine
+// version it unpacked, which is the one it starts, under whichever platform
+// folder it chose (windows-x86_64 on Windows, darwin-aarch64 on a Mac). ""
+// when it has none — not installed or not yet started — and root is where
+// the engines are, for a test that has no ZCode of its own.
+function installedAppVersion(root = join(zcodeDir(), "runtime", "provider")) {
+  const names = dirNames(root).flatMap((d) => dirNames(join(root, d)))
+  return names.filter((n) => SEMVER.test(n)).sort(semverOrder).pop() ?? ""
+}
+
+// appVersion is the version to ask as: ZCODE_APP_VERSION when it names one
+// (a client ZCode gates too, before the next release reads it from here),
+// else the client installed or FALLBACK_APP_VERSION, whichever is newer.
+const appVersion = (root) => {
+  const forced = (process.env.ZCODE_APP_VERSION ?? "").trim()
+  if (SEMVER.test(forced)) return forced
+  const installed = installedAppVersion(root)
+  return installed && semverOrder(installed, FALLBACK_APP_VERSION) > 0 ? installed : FALLBACK_APP_VERSION
+}
+const APP_VERSION = appVersion()
+const UA = "ZCode/" + APP_VERSION
+
 // secret is the key ZCode encrypts its credentials with.
 function secret() {
   let seed = process.env.ZCODE_CREDENTIAL_SECRET
@@ -1518,90 +1823,319 @@ function secret() {
   return createHash("sha256").update(seed).digest()
 }
 
-// ---- ZCode's v2 credential envelope ------------------------------------------------
-// The 3.18 app encrypts with a random 32-byte key kept in the OS credential
-// store: on Windows a generic credential whose target is
-// "<sha256hex of the credentials.json path>.ZCode Credential Encryption"
-// (@napi-rs/keyring names a Windows entry "<user>.<service>") and whose
-// password is the key's 43-char base64url. The envelope is
-// "enc:v2:os:<key fingerprint>:<iv>.<tag>.<data>", the fingerprint being
-// sha256(key).hex.slice(0, 24) — so the envelope itself names which key
-// opens it, and the reader matches candidates against it rather than
-// recomputing the app's path hash. "enc:v2:env:<fp>:…" is the same with a
-// key made from ZCODE_CREDENTIAL_SECRET. The payload layout is v1's.
-//
-// Keys are read with a powershell CredRead (no native dependency), cached
-// per process for a while; a miss clears the cache once, so a key added
-// after this process started is found on the next read.
+// ---- enc:v2 (ZCode 3.18+, #1196) ----------------------------------------------------
+// ZCode 3.18 writes credentials.json's values as
+// "enc:v2:os:<24 hex>:<iv>.<tag>.<data>": the same AES-256-GCM payload as
+// enc:v1, but the key no longer comes from a machine-user seed. It is a
+// 43-char base64url string (32 bytes) kept in the system's own credential
+// store, put there by ZCode itself — beside the file sits a
+// ~/.zcode/v2/credential-source holding "os" — and the 24 hex are
+// sha256(key)'s first half, so the right key is told without opening the
+// store. The entry's service is "ZCode Credential Encryption" (the same
+// name on every platform, read the same way by ZCode's own VS Code
+// extension); on Windows its account is sha256 of the absolute path of
+// the credentials.json it wrote and the entry is a Credential Manager
+// generic credential whose blob is the password as UTF-16LE, on a Mac it
+// sits in the login Keychain, on a Linux desktop in the Secret Service.
+// A value of the form enc:v2:env: takes its key from the
+// ZCODE_CREDENTIAL_SECRET variable, or from a file
+// (ZCODE_CREDENTIAL_SECRET_FILE, or ~/.zcode/v2/credential-secret),
+// sha256'd, as ZCode's own reader takes it.
 
-const V2_OS = "enc:v2:os:"
-const V2_ENV = "enc:v2:env:"
-const V2_TTL = 10 * 60_000
-let v2Cache = { at: 0, keys: [] }
+const KEYRING_SERVICE = "ZCode Credential Encryption"
+const V2 = /^enc:v2:(os|env):([a-f0-9]{24}):([A-Za-z0-9_.-]+)$/
+const KEYRING_PASSWORD = /^[A-Za-z0-9_-]{43}$/
 
-function v2Keys() {
-  if (Date.now() - v2Cache.at < V2_TTL) return v2Cache.keys
-  if (process.platform !== "win32") return (v2Cache.keys = [])
-  return (v2Cache.keys = osKeyCandidates() ?? [])
+// credAccounts are the keyring entry's candidate accounts: ZCode keys the
+// entry by the credentials.json it reads, the home folder's first, a moved
+// data folder's (dataBaseDir) second.
+function credAccounts() {
+  const accounts = [createHash("sha256").update(join(settingDir(), "credentials.json")).digest("hex")]
+  const moved = createHash("sha256").update(join(zcodeDir(), "credentials.json")).digest("hex")
+  if (moved !== accounts[0]) accounts.push(moved)
+  return accounts
 }
 
-// osKeyCandidates reads the app's key entries out of Windows's credential
-// store. null when powershell could not be run; [] when there are none.
-function osKeyCandidates() {
-  return _osKeyCandidatesMemo ?? (_osKeyCandidatesMemo = readOsKeys())
-}
-let _osKeyCandidatesMemo
-
-const PS_CREDREAD = `Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public class ZCredRead {
- [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
- public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
- [DllImport("advapi32.dll", EntryPoint="CredEnumerateW", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredEnumerate(string f, int fl, out int n, out IntPtr p, out int r);
- [DllImport("advapi32.dll", EntryPoint="CredReadW", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredRead(string t, int ty, int fl, out IntPtr p);
- [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
- public static string[] Read() {
-  int n, r; IntPtr p;
-  if (!CredEnumerate("*", 0, out n, out p, out r)) return new string[0];
-  var list = new System.Collections.Generic.List<string>();
-  for (int i = 0; i < n; i++) {
-   IntPtr e = Marshal.ReadIntPtr(p, i * IntPtr.Size);
-   var c = (CREDENTIAL)Marshal.PtrToStructure(e, typeof(CREDENTIAL));
-   if (c.CredentialBlobSize == 0 || !c.TargetName.Contains("ZCode Credential Encryption")) continue;
-   IntPtr q;
-   if (!CredRead(c.TargetName, 1, 0, out q)) continue;
-   var full = (CREDENTIAL)Marshal.PtrToStructure(q, typeof(CREDENTIAL));
-   list.Add(Marshal.PtrToStringUni(full.CredentialBlob, full.CredentialBlobSize / 2));
-   Marshal.FreeCoTaskMem(q);
+// napiEntries holds the Entry classes of the @napi-rs/keyring modules
+// bundled with the ZCode desktop installs on this machine, the binaries
+// ZCode itself reads the entry with; null when there are none. The roots
+// are the installs' usual places, named as each platform unpacks an
+// Electron app's resources (a Mac's ZCode.app/Contents/Resources, the
+// resources folder elsewhere); the module needs no store of its own
+// beyond the platform's.
+let napiEntries
+function napiEntriesOf() {
+  if (napiEntries !== undefined) return napiEntries
+  napiEntries = []
+  const want = `keyring-${process.platform}-${process.arch}`
+  const roots =
+    process.platform === "darwin"
+      ? [join("/Applications", "ZCode.app", "Contents", "Resources"), join(homedir(), "Applications", "ZCode.app", "Contents", "Resources")]
+      : process.platform === "win32"
+        ? [join(process.env.LOCALAPPDATA ?? "", "Programs", "ZCode", "resources")]
+        : [join("/opt", "ZCode", "resources"), join("/usr", "lib", "zcode", "resources"), join(homedir(), ".local", "share", "ZCode", "resources")]
+  for (const root of roots) {
+    const napi = join(root, "app.asar.unpacked", "node_modules", "@napi-rs")
+    let names
+    try {
+      names = readdirSync(napi)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      if (name !== want && !name.startsWith(want + "-")) continue
+      let file
+      try {
+        file = readdirSync(join(napi, name)).find((f) => /^keyring\..+\.node$/.test(f))
+      } catch {
+        continue
+      }
+      if (!file) continue
+      try {
+        const Entry = createRequire(import.meta.url)(join(napi, name, file)).Entry
+        if (Entry) napiEntries.push(Entry)
+      } catch {}
+    }
   }
-  return list.ToArray();
- }
+  if (!napiEntries.length) napiEntries = null
+  return napiEntries
 }
-'@
-[ZCredRead]::Read() | ForEach-Object { $_ }`
 
-function readOsKeys() {
-  let out
+// napiKeyring reads the entry through a bundled keyring module: { key } when
+// it gave one, { refused } when a module answered anything but "no such
+// entry" (a denied or cancelled Keychain prompt, a locked keyring), {}
+// when none had it. linux's store matches ZCode's own choice.
+function napiKeyring(account) {
+  for (const Entry of napiEntriesOf() ?? []) {
+    try {
+      const p = new Entry(KEYRING_SERVICE, account, { linux: { store: "secret-service" } }).getPassword()
+      if (typeof p === "string" && KEYRING_PASSWORD.test(p)) return { key: p }
+    } catch (e) {
+      // the keyring crate's NoEntry: "No matching entry found in secure storage"
+      if (!/no matching entry|not found|no entry/i.test(String(e?.message ?? e))) return { refused: "the keyring said no" }
+    }
+  }
+  return {}
+}
+
+// WIN_CRED_PS reads a Windows Credential Manager entry through PowerShell's
+// CredReadW, for a machine with no ZCode desktop install to take a keyring
+// module from. The Rust keyring crate ZCode bundles keeps the entry as a
+// generic credential named "<account>.<service>" whose blob is the password
+// as UTF-16LE; the script prints the blob as base64. -EncodedCommand keeps
+// the P/Invoke source out of the shell's quoting.
+const WIN_CRED_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  "$t = '__TARGET__'",
+  "$sig = @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public class CredHelper {",
+  "  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]",
+  "  public struct CREDENTIAL {",
+  "    public int Flags; public int Type; public string TargetName; public string Comment;",
+  "    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;",
+  "    public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist;",
+  "    public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;",
+  "  }",
+  "  [DllImport(\"advapi32.dll\", CharSet=CharSet.Unicode, SetLastError=true)]",
+  "  public static extern bool CredReadW(string target, int type, int flags, out IntPtr credPtr);",
+  "  [DllImport(\"advapi32.dll\")]",
+  "  public static extern void CredFree(IntPtr cred);",
+  "  public static string Read(string target) {",
+  "    IntPtr ptr;",
+  "    if (!CredReadW(target, 1, 0, out ptr)) return \"ERR:\" + Marshal.GetLastWin32Error();",
+  "    try {",
+  "      var c = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));",
+  "      if (c.CredentialBlobSize <= 0) return \"EMPTY\";",
+  "      var bytes = new byte[c.CredentialBlobSize];",
+  "      Marshal.Copy(c.CredentialBlob, bytes, 0, bytes.Length);",
+  "      return Convert.ToBase64String(bytes);",
+  "    } finally { CredFree(ptr); }",
+  "  }",
+  "}",
+  "'@",
+  "Add-Type -TypeDefinition $sig -Language CSharp",
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+  "[CredHelper]::Read($t)",
+].join("\n")
+
+// winCredKey reads the entry's password from Windows Credential Manager,
+// which never asks the user; { key } or {}.
+function winCredKey(target) {
   try {
-    out = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS_CREDREAD], { timeout: 20_000, encoding: "utf8", windowsHide: true })
+    const script = WIN_CRED_PS.replace("__TARGET__", target.replace(/'/g, "''"))
+    const out = execSync(`powershell -NoProfile -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`, {
+      encoding: "utf8",
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    }).trim()
+    const blob = Buffer.from(out, "base64")
+    for (const enc of ["utf16le", "utf8"]) {
+      const p = blob.toString(enc).replace(/\0+$/, "")
+      if (KEYRING_PASSWORD.test(p)) return { key: p }
+    }
+  } catch {}
+  return {}
+}
+
+// cliKey runs a store's own CLI reader: { key } when it printed a key's
+// shape, {} when the store has no such entry or there is no reader, and
+// { refused } for any other end — a Mac's `security` exits 44 for an
+// entry not found, and anything else (the user denied or cancelled the
+// Keychain prompt, or left it past the timeout) is the user's answer,
+// never asked again on the plugin's own.
+function cliKey(cmd) {
+  try {
+    const out = execFileSync(cmd[0], cmd.slice(1), {
+      encoding: "utf8",
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    })
+    const p = String(out ?? "").trim()
+    return KEYRING_PASSWORD.test(p) ? { key: p } : {}
+  } catch (e) {
+    if (e?.code === "ENOENT") return {}
+    if (cmd[0] === "security" && e?.status === 44) return {}
+    if (cmd[0] === "secret-tool" && e?.status === 1 && !String(e?.stderr ?? "").trim()) return {}
+    return { refused: `${cmd[0]} answered ${e?.signal ?? e?.status ?? "an error"}` }
+  }
+}
+
+// storeKey reads the entry's password from the platform's own store:
+// through a ZCode install's keyring module first — the read ZCode itself
+// makes — else Windows' Credential Manager (CredReadW), a Mac's Keychain
+// (find-generic-password, by service alone: ZCode's own item keeps no
+// account), a Linux desktop's Secret Service (secret-tool, by the
+// attributes ZCode's keyring writes; alone by service as a fallback).
+// { key }, { refused } (see cliKey), or {} when the store, or a reader
+// for it, has none. Each read is made once per sign-in (ask.read): the
+// Mac's read by service alone is one read for every account.
+function storeKey(account, ask) {
+  const once = (id, read) => {
+    if (!ask.read.has(id)) ask.read.set(id, read())
+    return ask.read.get(id)
+  }
+  const napi = once(`napi\0${account}`, () => napiKeyring(account))
+  if (napi.key || napi.refused) return napi
+  if (process.platform === "win32") return once(`win\0${account}`, () => winCredKey(`${account}.${KEYRING_SERVICE}`))
+  if (process.platform === "darwin") return once("security", () => cliKey(["security", "-q", "find-generic-password", "-s", KEYRING_SERVICE, "-w"]))
+  if (process.platform === "linux") {
+    const by = once(`secret-tool\0${account}`, () => cliKey(["secret-tool", "lookup", "service", KEYRING_SERVICE, "username", account]))
+    if (by.key || by.refused) return by
+    return once("secret-tool", () => cliKey(["secret-tool", "lookup", "service", KEYRING_SERVICE]))
+  }
+  return {}
+}
+
+// ZCode's enc:v2:os key sits in the system's keychain, which is another
+// app's secret: reading it may put up a prompt ("magpie-bun wants to use
+// … ZCode Credential Encryption"), and a read on a timer or for each
+// request put it up again and again, after ZCode had quit too, each time
+// the last answer was a no. So the store is read only while the user adds
+// the ZCode app's sign-in (askingStore), each entry once, and never
+// again on the plugin's own: a no, a cancel or no answer is the user's
+// answer, not something to retry. The key it gives is kept with the
+// sign-in (its osKey) and here by its hash (osKeys); every other read —
+// a request, the models, the usage card, the check-in — opens ZCode's
+// credentials with a key kept, or not at all.
+const osKeys = new Map()
+const keyHash = (k) => createHash("sha256").update(k).digest("hex").slice(0, 24)
+
+// keepOsKey holds a key a sign-in kept (base64url), for this process.
+function keepOsKey(text) {
+  if (typeof text !== "string" || !KEYRING_PASSWORD.test(text)) return
+  const k = Buffer.from(text, "base64url")
+  if (k.length === 32) osKeys.set(keyHash(k), k)
+}
+
+// askingStore runs fn with the store open to one read per entry, as the
+// user's adding the sign-in asks; refused says whether the store said no.
+let storeAsk = null
+function askingStore(fn) {
+  const ask = { read: new Map(), refused: "" }
+  storeAsk = ask
+  try {
+    return { value: fn(), refused: ask.refused }
+  } finally {
+    storeAsk = null
+  }
+}
+
+// osKey is the credential store's key whose hash the envelope names, or
+// null without one: a key kept, else — only inside askingStore — the
+// store's, read once.
+function osKey(hash) {
+  const kept = osKeys.get(hash)
+  if (kept) return kept
+  const ask = storeAsk
+  if (!ask || ask.refused) return null
+  for (const account of credAccounts()) {
+    const r = storeKey(account, ask)
+    if (r.refused) {
+      ask.refused = r.refused
+      return null
+    }
+    if (!r.key) continue
+    const candidate = Buffer.from(r.key, "base64url")
+    if (candidate.length !== 32) continue
+    osKeys.set(keyHash(candidate), candidate)
+    if (keyHash(candidate) === hash) return candidate
+  }
+  return null
+}
+
+// osKeyOf is the kept key (base64url) that opens credentials.json's
+// enc:v2:os values, for a sign-in to keep; "" without one.
+function osKeyOf(store) {
+  for (const v of Object.values(store ?? {})) {
+    const m = typeof v === "string" ? V2.exec(v) : null
+    if (m?.[1] === "os" && osKeys.get(m[2])) return osKeys.get(m[2]).toString("base64url")
+  }
+  return ""
+}
+
+// envKey is the enc:v2:env key, sha256 of the secret ZCode's own reader
+// would take; null without one.
+let envKeyCache
+function envKey() {
+  if (envKeyCache !== undefined) return envKeyCache
+  envKeyCache = null
+  const v = process.env.ZCODE_CREDENTIAL_SECRET
+  const f = process.env.ZCODE_CREDENTIAL_SECRET_FILE
+  if (v && f) throw new Error("ZCode credential secret: both a variable and a file name it; keep one")
+  if (v) {
+    envKeyCache = createHash("sha256").update(v).digest()
+    return envKeyCache
+  }
+  let d
+  try {
+    d = readFileSync(f || join(settingDir(), "credential-secret"), "utf8")
+  } catch {
+    return envKeyCache
+  }
+  const len = Buffer.byteLength(d)
+  if (len >= 32 && len <= 4096) envKeyCache = createHash("sha256").update(d).digest()
+  return envKeyCache
+}
+
+// decryptV2 opens an enc:v2 value, as ZCode's own reader does: the key by
+// the source the envelope names, checked against the envelope's hash
+// before the payload's AES-256-GCM is opened. null when it can't.
+function decryptV2(v) {
+  const m = V2.exec(v)
+  if (!m) return null
+  const [, source, hash, payload] = m
+  let key
+  try {
+    key = source === "os" ? osKey(hash) : envKey()
   } catch {
     return null
   }
-  const text = `${out.stdout ?? ""}\n${out.stderr ?? ""}`
-  const keys = []
-  for (const line of text.split(/\r?\n/)) {
-    const t = line.trim()
-    if (!/^[A-Za-z0-9_-]{43}$/.test(t)) continue
-    const key = Buffer.from(t, "base64url")
-    if (key.length !== 32) continue
-    keys.push({ fp: createHash("sha256").update(key).digest("hex").slice(0, 24), key })
-  }
-  return keys
-}
-
-// openV2 opens a v2 envelope's payload with a key: v1's layout, v2's key.
-function openV2(key, payload) {
+  if (!key || key.length !== 32) return null
+  if (createHash("sha256").update(key).digest("hex").slice(0, 24) !== hash) return null
   const parts = payload.split(".")
   if (parts.length !== 3) return null
   try {
@@ -1614,36 +2148,80 @@ function openV2(key, payload) {
   }
 }
 
-// decrypt opens what ZCode stored: v1 (the 3.16-and-older app, key from the
-// machine seed), v2:os (the 3.18 app, key from the OS credential store), and
-// v2:env (a managed secret). extraKeys are tried beside the store's (tests,
-// or a caller that already holds the key). null when none of them opens it.
-function decrypt(key, v, extraKeys = []) {
+function decrypt(key, v) {
   if (typeof v !== "string") return null
-  if (v.startsWith("enc:v1:")) {
-    return openV2(key, v.slice(7))
-  }
-  if (v.startsWith(V2_OS) || v.startsWith(V2_ENV)) {
-    const head = v.startsWith(V2_OS) ? V2_OS : V2_ENV
-    const rest = v.slice(head.length)
-    const fp = rest.slice(0, rest.indexOf(":"))
-    const payload = rest.slice(fp.length + 1)
-    if (!fp || !payload) return null
-    const candidates = [...extraKeys, ...v2Keys()]
-    for (const { fp: known, key: k } of candidates) {
-      if (known !== fp) continue
-      return openV2(k, payload)
-    }
-    // the key may have appeared since: clear the cache and ask once more
-    _osKeyCandidatesMemo = null
-    v2Cache = { at: 0, keys: [] }
-    for (const { fp: known, key: k } of v2Keys()) {
-      if (known !== fp) continue
-      return openV2(k, payload)
-    }
+  if (v.startsWith("enc:v2:")) return decryptV2(v)
+  if (!v.startsWith("enc:v1:")) return null
+  const parts = v.slice(7).split(".")
+  if (parts.length !== 3) return null
+  try {
+    const [iv, tag, data] = parts.map((p) => Buffer.from(p.replace(/=+$/, ""), "base64url"))
+    const d = createDecipheriv("aes-256-gcm", key, iv)
+    d.setAuthTag(tag)
+    return Buffer.concat([d.update(data), d.final()]).toString("utf8")
+  } catch {
     return null
   }
-  return null
+}
+
+// UNREADABLE_SIGN_IN says why a sign-in "as ZCode" has no session to
+// read: ZCode 3.18 writes credentials.json's values as "enc:v2:os:…",
+// bound to the system's own key store, and that store — nor
+// ZCODE_CREDENTIAL_SECRET — gave the key (#1196). With one, they read.
+const UNREADABLE_SIGN_IN = "ZCode 3.18 keeps its sign-in in a new form this plugin can't read yet: add the account with a Z.ai or BigModel sign-in"
+
+// LOCKED_SIGN_IN is a ZCode app's sign-in that holds no key for ZCode
+// 3.18's credentials: the keychain is read only when the sign-in is added
+// (askingStore), so one added before, or moved from magpie's built-in,
+// uses what it saved until it is added again.
+const LOCKED_SIGN_IN = "ZCode 3.18 locks its sign-in with a key in the system's keychain, read only when you add this sign-in: add ZCode app's sign-in again to follow ZCode"
+
+// STORE_REFUSED is the sign-in's failure when the keychain didn't give
+// ZCode's key: the user denied or cancelled the prompt, or left it.
+const STORE_REFUSED = "The system's keychain didn't give ZCode's key (\"ZCode Credential Encryption\"): it was denied or not answered. Add the sign-in again and allow it, or sign in to Z.ai or BigModel here"
+
+// ownStoreLocked says whether credentials.json holds an enc:v2 value
+// whose key isn't at hand (a kept os key, or the env's).
+function ownStoreLocked(store = readJSON(join(zcodeDir(), "credentials.json"))) {
+  if (!store || typeof store !== "object") return false
+  try {
+    for (const value of Object.values(store)) {
+      const match = typeof value === "string" ? V2.exec(value) : null
+      if (match && !(match[1] === "os" ? osKey(match[2]) : envKey())) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+// ownStoreUnreadable says whether ZCode's credentials.json holds values
+// in a form decrypt can't read: an enc: form it knows nothing of, or an
+// enc:v2 one whose key — the system store's or the env's — it can't get.
+function ownStoreUnreadable() {
+  const store = readJSON(join(zcodeDir(), "credentials.json"))
+  if (!store || typeof store !== "object") return false
+  let v2 = false
+  for (const v of Object.values(store)) {
+    if (typeof v !== "string" || !v.startsWith("enc:")) continue
+    if (v.startsWith("enc:v1:")) continue
+    if (V2.test(v)) {
+      v2 = true
+      continue
+    }
+    return true
+  }
+  if (!v2) return false
+  try {
+    for (const value of Object.values(store)) {
+      const match = typeof value === "string" ? V2.exec(value) : null
+      if (!match) continue
+      if (!(match[1] === "os" ? osKey(match[2]) : envKey())) return true
+    }
+    return false
+  } catch {
+    return true
+  }
 }
 
 function readJSON(path) {
@@ -1766,35 +2344,112 @@ function ownLocation(store, key) {
 // its key: the secret of the key it names, read as ZCode lists the
 // project's keys (BigModel's token bare, Z.ai's as a Bearer). Nothing is
 // made: a location whose key is gone (404) leaves the sign-in keyless, as
-// before; any other failure is said. A key read is kept for the token.
+// before; any other failure is said. A key read is kept for the token, and
+// the last key read for the location (lastKeys) serves while a read can't
+// reach Z.ai, so a network that drops one read keeps the plan's key; an
+// answer that refused the read (a 401, a 500) is said as before. The read
+// is bounded (KEY_READ_MS): an ask that hung for minutes
+// held the request with it (#1020, takomitkm). A read that never reached
+// Z.ai — the socket (ECONNRESET), a timeout, the name — with no key read
+// before is thrown marked unreached, which serve answers as a wall
+// (wallAnswer): it is the network, not the sign-in, so it says nothing of
+// signing in again.
 const locatedKeys = new Map()
+const lastKeys = new Map()
+const KEY_READ_MS = 20_000
 async function located(s) {
   if (!s || s.key || !s.loc || !s.token) return s
   const l = s.loc
-  const id = [s.token, l.origin, l.org, l.project, l.apiKeyId].join("\0")
+  const at = [s.site, l.origin, l.org, l.project, l.apiKeyId].join("\0")
+  const id = s.token + "\0" + at
   let got = locatedKeys.get(id)
   if (!got || (got.err && Date.now() - got.at >= 60_000)) {
     const auth = s.site === "zai" ? "Bearer " + s.token : s.token
     try {
-      const secret = first((await call("GET", `${keysURL(l.origin, l.org, l.project)}/copy/${encodeURIComponent(l.apiKeyId)}`, { auth }))?.secretKey)
+      const secret = first((await call("GET", `${keysURL(l.origin, l.org, l.project)}/copy/${encodeURIComponent(l.apiKeyId)}`, { auth, signal: AbortSignal.timeout(KEY_READ_MS) }))?.secretKey)
       got = secret ? { key: `${l.apiKeyId}.${secret}` } : { err: new Error("no secret for the key") }
     } catch (e) {
       got = e?.status === 404 ? { key: "" } : { err: e }
     }
+    if (got.err && unreached(got.err) && lastKeys.get(at)) got.key = lastKeys.get(at)
+    else if (!got.err) lastKeys.set(at, got.key)
     got.at = Date.now()
     locatedKeys.set(id, got)
   }
-  if (got.err) throw new Error(`ZCode's ${SITES[s.site].name} coding plan key: ${got.err.message} — sign in to ZCode again`)
+  if (got.err && !got.key) {
+    const name = SITES[s.site].name
+    if (unreached(got.err)) {
+      const e = new Error(`ZCode's ${name} coding plan key: ${got.err.message} — ${name} could not be reached, so the request was not sent`)
+      e.unreached = true
+      throw e
+    }
+    throw new Error(`ZCode's ${name} coding plan key: ${got.err.message} — sign in to ZCode again`)
+  }
   if (got.key) s.key = got.key
   return s
+}
+
+// unreached says whether a fetch failed before any answer: the socket
+// closed or refused, a timeout, a name that didn't resolve. An answer with
+// a status (ZError) never is, nor is a caller's abort.
+const UNREACHED = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|socket connection was closed|ConnectionRefused|ConnectionClosed|FailedToOpenSocket|fetch failed|timed out/i
+function unreached(e) {
+  if (!e || e instanceof ZError || e.name === "AbortError") return false
+  if (e.name === "TimeoutError") return true
+  return [e.code, e.message, e.cause?.code, e.cause?.message].some((x) => typeof x === "string" && UNREACHED.test(x))
+}
+
+// wallAnswer is a lane that can't serve the request now — not reached, or
+// its plan known full — told to magpie as a wall: a 429 whose error.code
+// is one of magpie's wallCodes (yetone/magpie@067e4c484), which it sends
+// once, never again in place, and rests as a rate limit, a minute at
+// first, while the next account is asked. A thrown error was a 502 that
+// magpie asked again eight times (#1020). The words are kept off magpie's
+// quota and credit words, so the rest stays a brief one.
+function wallAnswer(message) {
+  const error = { type: "rate_limit_error", code: "user_model_rate_limited", message }
+  return new Response(JSON.stringify({ type: "error", error }), { status: 429, statusText: STATUS_TEXT[429], headers: { "content-type": "application/json" } })
+}
+
+// planFull is a coding plan key whose last usage read showed a window
+// counted full with its reset ahead: until then (and for PLAN_FULL_TRUST
+// after the read at most) free first's replay doesn't send to it.
+const planFull = new Map()
+const PLAN_FULL_TRUST = 30 * 60_000
+function notePlan(key, windows) {
+  if (!key) return
+  let until = 0
+  for (const w of windows ?? []) {
+    if (w.aside) continue
+    const full = (isNum(w.amount) && isNum(w.limit) && w.limit > 0 && w.amount >= w.limit) || (isNum(w.used) && w.used >= 100)
+    const t = Date.parse(w.resetsAt ?? "")
+    if (full && t > Date.now()) until = Math.max(until, t)
+  }
+  if (until) planFull.set(key, { until, at: Date.now() })
+  else planFull.delete(key)
+}
+function planFullUntil(key) {
+  const f = key && planFull.get(key)
+  if (!f) return 0
+  const now = Date.now()
+  if (now >= f.until || now - f.at >= PLAN_FULL_TRUST) {
+    planFull.delete(key)
+    return 0
+  }
+  return f.until
 }
 
 // ownSignIn is what ZCode is signed in to now: the account, its coding
 // plan key, ZCode's session token (the Start Plan's key) and the team plan
 // it is switched to; null when it has none of them.
+//
+// A store whose enc:v2 values it can't open is unknown, not empty: null,
+// so a sign-in keeps what it saved rather than a part read (a key from
+// config.json with no session, no account name).
 function ownSignIn() {
   const store = readJSON(join(zcodeDir(), "credentials.json"))
   if (!store || typeof store !== "object") return null
+  if (ownStoreLocked(store)) return null
   const key = secret()
   let s = { key: "", base: "" }
   for (const [name, v] of Object.entries(store)) {
@@ -1817,9 +2472,13 @@ function ownSignIn() {
   else s = { ...s, jwt, base: s.base || ZAI_BASE, site: s.base === BIGMODEL_BASE ? "bigmodel" : "zai" }
   if (!s.key && !s.jwt && !isTeam(s)) return null
   let info = {}
-  for (const name of ["oauth:zai:user_info", "oauth:bigmodel:user_info"]) {
+  // The JWT belongs to the app's active sign-in. Cached profiles from
+  // another provider must not name it, and 3.18's China sign-in is zai_cn.
+  const active = decrypt(key, store["oauth:active_provider"])
+  const families = [...new Set([active, "zai", "zai_cn", "bigmodel"].filter((x) => ["zai", "zai_cn", "bigmodel"].includes(x)))]
+  for (const name of families.map((x) => `oauth:${x}:user_info`)) {
     const v = decrypt(key, store[name])
-    if (v && !first(info.email, info.name, info.user_id)) {
+    if (v && !first(info.email, info.name, info.user_id, info.displayName, info.username, info.id)) {
       try {
         info = JSON.parse(v)
       } catch {}
@@ -1832,13 +2491,15 @@ function ownSignIn() {
 function asZCode() {
   return {
     url: "",
-    instructions: "Uses the account the ZCode app is signed in to, and follows it while ZCode stays signed in to that account.",
+    instructions: "Uses the account the ZCode app is signed in to, and follows it while ZCode stays signed in to that account. ZCode 3.18 locks its sign-in with a key in the system's keychain (\"ZCode Credential Encryption\"): it is read once now, and your system may ask you to allow it.",
     method: "auto",
     async callback() {
-      const own = ownSignIn()
-      if (!own) return { type: "failed", error: "ZCode isn't signed in on this computer; sign in to ZCode, or sign in to Z.ai or BigModel here" }
+      // the one time the keychain is read: the user is adding this sign-in
+      const { value: own, refused } = askingStore(() => ownSignIn())
+      if (!own) return { type: "failed", error: refused ? STORE_REFUSED : ownStoreUnreadable() ? UNREADABLE_SIGN_IN : "ZCode isn't signed in on this computer; sign in to ZCode, or sign in to Z.ai or BigModel here" }
       const { user, uid, ...s } = own
-      const state = { source: "zcode", device: anyDevice, ...s }
+      const osKey = osKeyOf(readJSON(join(zcodeDir(), "credentials.json")))
+      const state = { source: "zcode", device: anyDevice, ...s, ...(osKey ? { osKey } : {}) }
       return { type: "success", refresh: JSON.stringify(state), access: s.key || s.jwt || "", expires: 0, accountId: user, ...(uid ? { uid } : {}) }
     },
   }
@@ -1852,16 +2513,23 @@ function stateOf(auth) {
       s = JSON.parse(auth.refresh)
     } catch {}
     if (s.source === "zcode") {
+      // ZCode 3.18's key, as this sign-in read it when it was added: the
+      // keychain itself is never read here (see osKeys)
+      keepOsKey(s.osKey)
       // ZCode's own, read now, while ZCode is signed in to this same
       // account. Signed out, or signed in to another account since, it is
       // what it was when this was signed in: another account's key would
       // send this account's requests as that one, and an expired session
       // says sign in again (EXPIRED) rather than borrowing another's.
       const own = ownSignIn()
-      // (by user id where both have one: another account may share the name)
-      if (own && own.user === String(auth.accountId ?? "") && (!own.uid || !auth.uid || own.uid === String(auth.uid))) {
+      // (by user id where both have one: another account may share the name.
+      // An entry named by the pre-3.18 reader's fallback "ZCode", with no
+      // uid, is the app's own sign-in as it could name it then — patched to
+      // follow the app's account, the only one an entry so named can be.)
+      const legacyName = String(auth.accountId ?? "") === "ZCode" && !auth.uid
+      if (own && (own.user === String(auth.accountId ?? "") || legacyName) && (!own.uid || !auth.uid || own.uid === String(auth.uid))) {
         const { user, uid: _uid, ...now } = own
-        s = { source: "zcode", device: s.device, plan: s.plan, ...now }
+        s = { source: "zcode", device: s.device, plan: s.plan, ...(s.osKey ? { osKey: s.osKey } : {}), ...now }
       }
     }
     const site = siteOf(s.site)
@@ -1959,12 +2627,29 @@ function localConfig() {
 // remoteConfig is the release of ZCode's provider config zcode.z.ai names now.
 async function remoteConfig() {
   const signal = AbortSignal.timeout(8000)
-  const c = await call("GET", `${ZCODE}/api/v1/client/configs?app_version=${APP_VERSION}&platform=${platform()}`, { signal })
+  const c = await clientConfigs()
   const url = c?.configs?.builtin_provider_config_json
   if (!String(url ?? "").startsWith("https://")) throw new Error("ZCode's configs name no provider config")
   const res = await fetch(url, { headers: { "User-Agent": UA }, signal })
   if (!res.ok) throw new Error(`ZCode's provider config: ${res.status}`)
   return res.json()
+}
+
+// clientConfigs is what zcode.z.ai tells this client version
+// (/api/v1/client/configs): the provider config's address, and the
+// captcha its claims and requests need (claimNeedsCaptcha). A read that
+// came through is kept for 10 minutes; a failed one is not kept, and
+// throws.
+let clientCache = null
+async function clientConfigs() {
+  if (clientCache && Date.now() - clientCache.at < 600_000) return clientCache.c
+  const c = await call("GET", `${ZCODE}/api/v1/client/configs?app_version=${APP_VERSION}&platform=${platform()}`, { signal: AbortSignal.timeout(8000) })
+  clientCache = { c, at: Date.now() }
+  return c
+}
+// resetClientConfigs is for tests: the next read asks zcode.z.ai again.
+export function resetClientConfigs() {
+  clientCache = null
 }
 
 // config is ZCode's provider config, the later of zcode.z.ai's and an
@@ -2027,37 +2712,368 @@ function kept(res, text) {
 
 // ---- the plan's concurrency ------------------------------------------------------
 // ZCode serves one account a few requests at a time. Past that it answers 429
-// with code 3008, "user concurrency limit exceeded", or 3009, "model
-// concurrency limit exceeded": the request's turn has not come — not a plan
-// spent (1113/1005) and not a rate limit (1302/1303). magpie sends every
-// agent's and every session's requests of this computer through this one
-// process, and its own queue spaces an account's requests by the number
-// declared below (DEFAULT_CONCURRENCY, on the auth hook and in package.json);
-// a request the vendor refuses anyway waits a moment and asks again, the same
-// bytes. A refusal is immediate while a turn's answer is not, so a redundant
-// ask costs a round trip and no tokens.
+// with code 3008, "user concurrency limit exceeded", 3009, "model
+// concurrency limit exceeded", or 3010: the request's turn has not come — not
+// a plan spent (1113/1005) and not a rate limit (1302/1303). ZCode's own
+// client (3.17.2) reads the three as one ("当前系统繁忙"), asks again after 1s
+// and 2s, and then gives up; it sends one request per session at a time and
+// has no hold. magpie sends every agent's and every session's requests of
+// this computer through this one process, so the plugin does what that
+// client does: the Start Plan gets a few requests of an account in flight at
+// once (startGate), the rest wait their turn here instead of being sent to be
+// refused, and a refusal anyway is asked again twice (BUSY_WAITS). A refusal
+// of a request sent beside others of the same account lowers that account's
+// gate and waits its turn again (askBusy's requeue), as ZCode's own
+// dynamic-workflow governor cuts its cap and queues a capped subagent
+// request rather than failing it.
 //
-// The plugin keeps no gate of its own: a plan's cap depends on its tier (Z.ai
-// serves Max more at once than Pro, and Lite fewer) and is higher off-peak
-// (https://docs.z.ai/devpack/usage-policy), so a number written here would
-// hold a Max account to a Lite one's, with no way for the user to raise it.
+// The coding plan keeps no gate of the plugin's: its cap depends on its tier
+// (Z.ai serves Max more at once than Pro, and Lite fewer) and is higher
+// off-peak (https://docs.z.ai/devpack/usage-policy), so a number written here
+// would hold a Max account to a Lite one's. magpie's own queue spaces it by
+// the number declared below (DEFAULT_CONCURRENCY, on the auth hook and in
+// package.json), which a user raises on the account.
 const DEFAULT_CONCURRENCY = 3
-// DEFAULT_ACCOUNTS is how many of a user's ZCode accounts magpie sends
-// requests to at the same time (maxAccounts, on the auth hook and in
-// package.json): the first in the user's list, the next taking over once
-// one runs out or fails. 01huadalang on Discord: three accounts used at
-// once from one address got the address refused with a 405, two didn't. A
-// user sets their own on the provider (Accounts at once), 0 for no limit.
-const DEFAULT_ACCOUNTS = 2
-const BUSY_CODES = new Set(["3008", "3009"])
-// BUSY_WAITS are the waits between asks, longest last: about ten seconds of
-// them. Past that the account is saturated rather than busy, and magpie's
-// routing takes the request (or rests the account, as its 429 says).
-const BUSY_WAITS = [250, 500, 900, 1600, 2800, 4000]
+// No maxAccounts is declared: magpie sends requests to every ZCode account
+// of the user's, and a user still sets their own on the provider (Accounts
+// at once). 0.1.40 to 0.1.67 declared two, after 01huadalang's address was
+// refused with a 405 while three accounts took requests at once (Discord),
+// and the others sat in reserve until one ran out: a user with five gift
+// accounts saw two used (mathfournity on X). What the edge firewall counts
+// is this address's Start Plan requests in flight, not its accounts (see
+// busyHold), so that is what is held now, over every account (startGate's
+// address): as many as two accounts had in flight before, while a coding
+// plan account, on another host, is held to none of it.
+const BUSY_CODES = new Set(["3008", "3009", "3010"])
+// BUSY_WAITS are the waits before each ask again: ZCode's own client's,
+// 1s and 2s (kqo in its bundle). Past them the cap goes back to magpie,
+// which takes the request to another account or rests this one as its 429
+// says. Six asks over ten seconds, before 0.1.56, put two or three times the
+// requests a capped account could serve on the wire, and the agents' own
+// retries came on top.
+const BUSY_WAITS = [1000, 2000]
+// REQUEUE_MAX bounds how often one request is handed back to the gate by a
+// narrowing (askBusy): each narrowing lowers the gate, three to one at most
+// takes two, so more is a fault of the count, not ZCode.
+const REQUEUE_MAX = 4
+// The hint names neither "plan" nor "limit": after the vendor's "…limit
+// exceeded" either would read to magpie as a plan used up.
 const BUSY_HINT =
-  "ZCode serves one account a few requests at a time, and every agent and session of this computer asks through magpie; this request came behind the others, and the same request a moment later is served"
+  "ZCode serves one account a few requests at a time and was still busy when asked again after 1s and 2s; run fewer agents or subagents on ZCode at once, or try again in a moment"
 
-// busy says a 429 is that in-flight cap: its own code (3008, 3009), or its
+// startGate is the Start Plan's in-flight count per account. PR #395 measured
+// one Z.ai gift account at 3 of 12 parallel requests served in one run and 4
+// of 12 in another, so three are in flight at once, what magpie's queue sends
+// by DEFAULT_CONCURRENCY too. The gate holds them there when that queue
+// doesn't: a user who raised the account's number for the coding plan, two
+// magpie providers signed in to one account, a host that doesn't read
+// maxConcurrency. A cap the server still says now and then (a slot it lets
+// go of late, the ZCode app on the same account) the 1s re-ask gets past.
+// A request past them waits here, first come first served, until one is
+// answered to the end, up to startGate.wait; an agent that gives up leaves
+// the queue. A wait that runs out is answered startQueueAnswer's 429,
+// nothing sent. The gate lives in this process's memory alone, by account
+// (gateKey).
+//
+// An account ZCode serves fewer than that (plugins#438: one account, one
+// agent, never more than two in flight, and refused at two) is narrowed:
+// a request refused again at its 1s re-ask while others of this computer
+// were in flight beside it (busyCap) tells the cap is below the gate, and
+// the account's gate goes down to one fewer than were in flight, at least
+// one, for NARROW_FOR. Such a cap is this computer asking too much at once,
+// which the narrowed gate now stops, so it counts toward no firewall hold.
+// narrow is kept apart from lanes, which go when idle; now is its clock,
+// injectable for tests.
+const NARROW_FOR = 5 * 60_000
+const startGate = { inflight: 3, address: 6, wait: 120_000, lanes: new Map(), narrow: new Map(), now: () => Date.now() }
+// ADDRESS is the lane every account's Start Plan requests share as well as
+// their own: zcode.z.ai sees one address, and its firewall refused the whole
+// of it with 405 once ~10 were in flight (busyHold). startGate.address is
+// six, what two accounts of three each sent when the plugin declared
+// maxAccounts two, which no 405 followed. It is never narrowed.
+const ADDRESS = "\0address"
+
+// limitOf is how many of the account's Start Plan requests go at once: the
+// gate's number, or less while the account is narrowed.
+function limitOf(key) {
+  if (key === ADDRESS) return startGate.address
+  const n = startGate.narrow.get(key)
+  if (!n) return startGate.inflight
+  if (startGate.now() >= n.until) {
+    startGate.narrow.delete(key)
+    return startGate.inflight
+  }
+  return Math.min(startGate.inflight, n.limit)
+}
+
+// narrowed lowers the account's gate below the requests that were in flight
+// when one was refused again (busy, its own included), and says whether it
+// did: a lone request refused again is not this computer's doing.
+function narrowed(key) {
+  const busy = startGate.lanes.get(key)?.busy ?? 0
+  if (busy < 2) return false
+  const limit = Math.max(1, Math.min(limitOf(key), busy - 1))
+  // busy is kept to say why, in startQueueAnswer
+  startGate.narrow.set(key, { limit, until: startGate.now() + NARROW_FOR, busy })
+  return true
+}
+
+// startFull says the account's Start Plan slots are all taken, or others wait.
+const startFull = (key) => {
+  const l = startGate.lanes.get(key)
+  return !!l && (l.busy >= limitOf(key) || l.queue.length > 0)
+}
+
+// startSlot waits for one of the account's Start Plan slots: { release },
+// null when the wait (startGate.wait unless given) ran out first, or the
+// agent's abort thrown. A request handed back by a narrowing (requeued) was
+// first in line already, so it waits at the head of the queue.
+function startSlot(key, signal, { wait = startGate.wait, front = false } = {}) {
+  const lanes = startGate.lanes
+  let l = lanes.get(key)
+  // held is when each slot taken now was taken, for startQueueAnswer
+  if (!l) lanes.set(key, (l = { busy: 0, queue: [], held: new Set() }))
+  const next = () => {
+    while (l.busy < limitOf(key) && l.queue.length) l.queue.shift()()
+    if (!l.busy && !l.queue.length && lanes.get(key) === l) lanes.delete(key)
+  }
+  const take = () => {
+    l.busy++
+    const at = { at: startGate.now() }
+    l.held.add(at)
+    let gone = false
+    return {
+      release() {
+        if (gone) return
+        gone = true
+        l.busy--
+        l.held.delete(at)
+        next()
+      },
+    }
+  }
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"))
+  if (l.busy < limitOf(key) && !l.queue.length) return Promise.resolve(take())
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", aborted)
+      const i = l.queue.indexOf(go)
+      if (i >= 0) l.queue.splice(i, 1)
+    }
+    const go = () => {
+      leave()
+      resolve(take())
+    }
+    const aborted = () => {
+      leave()
+      next()
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"))
+    }
+    const timer = setTimeout(() => {
+      leave()
+      next()
+      resolve(null)
+    }, Math.max(0, wait))
+    signal?.addEventListener?.("abort", aborted, { once: true })
+    if (front) l.queue.unshift(go)
+    else l.queue.push(go)
+  })
+}
+
+// startSlots waits for a slot of the account's, then one of the address's
+// (ADDRESS), both within the one wait: { release } letting both go, or
+// { key } naming the lane whose wait ran out, nothing held. Every request
+// takes the account's first, so one holding the address's never waits for
+// an account's.
+async function startSlots(key, signal, { wait = startGate.wait, front = false } = {}) {
+  const until = Date.now() + wait
+  const mine = await startSlot(key, signal, { wait, front })
+  if (!mine) return { key }
+  let all
+  try {
+    all = await startSlot(ADDRESS, signal, { wait: until - Date.now(), front })
+  } catch (e) {
+    mine.release()
+    throw e
+  }
+  if (!all) {
+    mine.release()
+    return { key: ADDRESS }
+  }
+  return {
+    release() {
+      all.release()
+      mine.release()
+    },
+  }
+}
+
+// released hands res on and lets its slot go once ZCode's answer has come
+// to its end, failed, or been given up on (the agent's abort, the reader's
+// cancel) — the request is in flight at ZCode until then. The answer is read
+// as it comes, whether or not the agent reads it yet, so a reply read late,
+// or dropped unread, does not keep its slot past ZCode's own end of it.
+function released(res, slot, signal) {
+  if (!slot) return res
+  if (!res.body) {
+    slot.release()
+    return res
+  }
+  const reader = res.body.getReader()
+  const stop = (why) => {
+    slot.release()
+    reader.cancel(why).catch(() => {})
+  }
+  signal?.addEventListener?.("abort", () => slot.release(), { once: true })
+  const pump = async (c) => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        c.enqueue(value)
+      }
+      slot.release()
+      c.close()
+    } catch (e) {
+      slot.release()
+      try {
+        c.error(e)
+      } catch {}
+    }
+  }
+  // started, not awaited: the agent reads each chunk as it comes
+  const body = new ReadableStream({ start: (c) => void pump(c), cancel: stop })
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers })
+}
+
+// startQueueAnswer is a request whose wait for a slot ran out, never sent
+// (or, refused, not sent again): a 429 magpie reads as a rate limit, so it
+// tries the next account, and a short Retry-After. It says what the wait
+// was behind, as the gate saw it when the wait ran out: how many of the
+// lane's requests held its slots and since when, how many more waited, and
+// why the account's gate is below three, if it is. plugins#1572: "1 request
+// at a time … waited 120s behind the others and was not sent" named no
+// others, and the request had been sent and refused twice before it waited.
+function startQueueAnswer(key, { refused = false } = {}) {
+  const n = limitOf(key)
+  const s = n === 1 ? "" : "s"
+  const waited = `${Math.round(startGate.wait / 1000)}s`
+  const l = startGate.lanes.get(key)
+  const busy = l?.busy ?? 0
+  const queued = l?.queue.length ?? 0
+  const now = startGate.now()
+  const oldest = l?.held?.size ? Math.min(...[...l.held].map((h) => h.at)) : null
+  const holders = busy === 0
+    ? "no request held a slot when it ran out"
+    : `${busy} of ${key === ADDRESS ? "this computer's Start Plan requests" : "this account's requests"} held ${busy === 1 ? "its slot" : "the slots"}${oldest != null ? `, ${busy === 1 ? "in flight" : "the oldest in flight"} for ${lasted(now - oldest)}` : ""}`
+  const behind = `${holders}${queued ? `, and ${queued} more ${queued === 1 ? "was" : "were"} waiting` : ""}`
+  let message
+  if (key === ADDRESS) {
+    message = `ZCode's free Start Plan is sent ${n} request${s} at a time from this computer, over all its accounts, as more get the address refused; this one waited ${waited} for a slot and was not sent: ${behind}. Run fewer agents or subagents on ZCode at once, or try again`
+  } else {
+    const nr = startGate.narrow.get(key)
+    const why = nr && n < startGate.inflight
+      ? ` for the next ${lasted(nr.until - now)}, since ZCode refused a request as busy again at its re-ask while ${nr.busy} of this account's were in flight from this computer`
+      : ""
+    const head = refused
+      ? `ZCode refused this request as busy at its first ask and again at its re-ask, and its free Start Plan now serves this account ${n} request${s} at a time${why}; it waited ${waited} for a slot to send it again and was not sent again`
+      : `ZCode's free Start Plan serves this account ${n} request${s} at a time${why}; this one waited ${waited} for a slot and was not sent`
+    message = `${head}: ${behind}. Run fewer agents or subagents on ZCode at once, or try again`
+  }
+  const error = { type: "rate_limit_error", message }
+  return new Response(JSON.stringify({ type: "error", error }), {
+    status: 429, statusText: STATUS_TEXT[429], headers: { "content-type": "application/json", "retry-after": "5" },
+  })
+}
+
+// lasted says a duration as a person reads it: 45s, 2m 5s, 66m.
+function lasted(ms) {
+  const t = Math.max(0, Math.round(ms / 1000))
+  if (t < 60) return `${t}s`
+  const m = Math.floor(t / 60)
+  if (m >= 10) return `${m}m`
+  return t % 60 ? `${m}m ${t % 60}s` : `${m}m`
+}
+
+// busyHold is the firewall's countdown. Two days of logs (11-05 23:06–23:15
+// and 11-06 06:23–06:27) show the same shape: sustained ~18 requests/min on
+// the Start Plan, up to ~10 of them in flight against a cap of about three,
+// brings code-3008 caps in a run, and 3–7.5 minutes later the edge firewall
+// (errors.aliyun.com) refuses the whole IP with 405 for 1–2 hours. Re-asks
+// absorbed ~90% of those caps, so neither magpie nor the agent saw that the
+// address was saturated and nobody slowed the arrival rate down. startGate
+// now keeps this computer's own requests under the cap, so a cap is ZCode
+// busy or another client on the account; a request refused on its first ask
+// and again a second later (busyCap) is that, sustained, and BUSY_N of them
+// in one minute hold the Start Plan (zcode.z.ai only, process-wide, every
+// account) off BUSY_HOLD. A sustained cap of a request with others of the
+// same account in flight beside it counts for nothing either: it narrows the
+// account's gate (startGate), which then sends no more than ZCode serves
+// (plugins#438: an account served one at a time, two in flight from one
+// agent, held again and again at ~5 requests/min). #801's caps came with up
+// to ~10 in flight, which the gate now never sends, and an account whose
+// slots are taken elsewhere is narrowed to one within a few caps and then
+// refused alone, which counts as before. A cap the 1s re-ask got past counts for nothing:
+// on 0.1.55 every capped request counted, a lone late slot as much as a
+// saturated address, and busy afternoons held users for nothing. Replay of
+// both days: N=5, H=3min froze 2–7 minutes before the first 405 and spared
+// 37–52 requests. A held request answers 429 with Retry-After, so magpie
+// still reads a rate limit, rests the account and fails over; it is not the
+// 405/BlockedHint of an IP already refused. The coding plan, on another
+// host, is never held. The hold lives in this process's memory alone: magpie
+// restarting forgets it. Only model requests are held — balance reads, the
+// usage card and check-in still reach zcode.z.ai during it (the check-in
+// holds its own reads per account on a 429).
+const BUSY_N = 5
+const BUSY_WINDOW = 60_000
+const BUSY_HOLD = 3 * 60_000
+const busyHold = { hits: [], until: 0, now: () => Date.now() }
+// busyHold.now is the clock, injectable for tests: a hold's window, its
+// length and its expiry all read through it.
+const busyHeld = () => busyHold.now() < busyHold.until
+
+// busyCap records one sustained concurrency cap of a Start Plan request.
+// Only a run arms a hold; the window is cleared on arming, and a cap that
+// lands while the hold is on counts toward nothing — the hold's own 429s and
+// the first caps after it cannot keep re-arming it. It says true when the
+// cap narrowed the account instead: the request is then requeued, not
+// failed (see askBusy).
+function busyCap(key) {
+  if (key != null && narrowed(key)) return true
+  if (busyHeld()) return false
+  const now = busyHold.now()
+  busyHold.hits.push(now)
+  while (busyHold.hits.length && now - busyHold.hits[0] > BUSY_WINDOW) busyHold.hits.shift()
+  if (busyHold.hits.length >= BUSY_N) {
+    busyHold.until = now + BUSY_HOLD
+    busyHold.hits.length = 0
+  }
+  return false
+}
+
+// BUSY_HOLD_MARK marks an answer the hold made up: a request the gate or the
+// hold stopped locally never reached ZCode, and it says nothing about the
+// gift's quota. The gift paths (a -Trial pick, free first) read the mark
+// before they judge the answer spent, so a hold's 429 passes through as the
+// rate limit it is and arms no minute's rest (11-08: the hold's answer
+// through a -Trial entry read as "over its quota" with half the free quota
+// left).
+const BUSY_HOLD_MARK = "x-magpie-busy-hold"
+
+function busyHeldAnswer() {
+  const wait = Math.max(1, Math.ceil((busyHold.until - busyHold.now()) / 1000))
+  const error = {
+    type: "rate_limit_error",
+    message: `ZCode turned away ${BUSY_N} requests in the last minute as too many requests at once, each again when asked a second later. So that ZCode's firewall does not block this network, magpie sends no free Start Plan requests for the next ${wait}s. Wait, run fewer agents or subagents on ZCode at once, or use a GLM Coding Plan model`,
+  }
+  return new Response(JSON.stringify({ type: "error", error }), {
+    status: 429, statusText: STATUS_TEXT[429],
+    headers: { "content-type": "application/json", "retry-after": String(wait), [BUSY_HOLD_MARK]: "1" },
+  })
+}
+
+// busy says a 429 is that in-flight cap: its own code (3008, 3009, 3010), or its
 // own words when the envelope carries no code.
 function busy(status, text) {
   if (status !== 429) return false
@@ -2098,22 +3114,40 @@ function busyAnswer(res, text) {
 }
 
 // askBusy asks once and, when the answer is the vendor's in-flight cap
-// (3008/3009, or its own words), asks again through BUSY_WAITS's waits, a
-// quarter of a second and longer — about ten seconds of them. Past that the
-// account is saturated rather than busy, and the cap goes back as
-// busyAnswer's 429. The plan path's patience, shared with free first's
-// replay, whose plan has a cap of its own.
-async function askBusy(u, o, hs) {
+// (3008/3009/3010, or its own words), asks again after BUSY_WAITS's waits,
+// 1s and then 2s, as ZCode's own client does. Past them the cap goes back as
+// busyAnswer's 429. A request refused again at its 1s re-ask is a sustained
+// cap, told to onCap once (the firewall hold's count); one the re-ask got
+// past is not. When onCap says the cap narrowed the account (others of this
+// computer were in flight on it), asking again in 2s would only be refused
+// beside them again: the busyAnswer goes back at once marked `requeue`, and
+// the Start Plan path waits for one of those others to end and sends it
+// again (JJLIN070414 on X: two sessions on one account, each pair's second
+// request failed 429 where ZCode's own client queues it). The plan path's
+// patience, shared with free first's replay, whose plan has a cap of its own.
+async function askBusy(u, o, hs, onCap) {
   let res = await fetch(u, { ...o, headers: hs })
+  let caps = 0
   for (let i = 0; res.status === 429; i++) {
     const text = await res.text()
     const cap = busy(429, text)
+    // one request's refusals are one saturation signal, not one per ask
+    if (cap && ++caps === 2 && onCap?.() === true) {
+      res = busyAnswer(res, text)
+      res.requeue = true
+      break
+    }
+    // the hold armed: a request already in flight stops asking too. The
+    // second check catches the asks that capped before the hold armed and
+    // woke from their wait after it. Keying on onCap keeps the coding plan
+    // and free first's replay (no onCap) as they are.
+    if (cap && onCap && busyHeld()) { res = busyHeldAnswer(); break }
     if (!cap || i >= BUSY_WAITS.length) {
       res = cap ? busyAnswer(res, text) : new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
       break
     }
-    const w = BUSY_WAITS[i]
-    await sleep(Math.round(w * (0.75 + Math.random() * 0.5)))
+    await sleep(BUSY_WAITS[i])
+    if (onCap && busyHeld()) { res = busyHeldAnswer(); break }
     res = await fetch(u, { ...o, headers: hs })
   }
   return res
@@ -2249,7 +3283,12 @@ function startHeaders(h, jwt) {
   out.set("HTTP-Referer", ZCODE)
   out.set("User-Agent", UA + " ai-sdk/anthropic/3.0.81")
   out.set("X-ZCode-App-Version", APP_VERSION)
-  out.set("X-Title", "Z Code@cli")
+  // the desktop app's agent names itself electron: 3.17.2's
+  // zcode-protocol-entrypoint passes sourceTitle "electron", and a bare
+  // run under app-server says the same (Mvc in glm/zcode.cjs); "cli" is
+  // the zcode command line's alone, which sends no X-Device-Mid on the
+  // app's calls and no desktop prompt texts, as this plugin does
+  out.set("X-Title", "Z Code@electron")
   out.set("X-Release-Channel", "production")
   const o = intl()
   out.set("X-Client-Language", o.locale || "unknown")
@@ -2266,6 +3305,30 @@ function startHeaders(h, jwt) {
   // 3.16's createModelRequestAttributionHeaders: what asked the model
   out.set("x-zcode-query-source", "main_turn")
   return out
+}
+
+// queryOf is the request's x-query-id, as 3.17.2's
+// createModelRequestAttributionHeaders (zft in glm/zcode.cjs) sends it:
+// the user's query, "query_" + a UUID with the prefix cut, the same for
+// every request of one turn (the tool calls the model makes on the way)
+// and a new one for the next thing the user says. The agent's turns are
+// counted: a user message that carries text, not tool results alone,
+// starts a query. A body that doesn't read gives none, and none is sent.
+function queryOf(text, session) {
+  let b
+  try {
+    b = JSON.parse(text)
+  } catch {
+    return ""
+  }
+  if (!Array.isArray(b?.messages)) return ""
+  let n = 0
+  for (const m of b.messages) {
+    if (m?.role !== "user") continue
+    const c = m.content
+    if (typeof c === "string" ? c.trim() : Array.isArray(c) && c.some((x) => x && x.type !== "tool_result")) n++
+  }
+  return n ? uuidOf("zcode-query\0" + session + "\0" + n) : ""
 }
 
 // Claude Code's tool search, as ZCode's plans take it. Claude Code
@@ -2369,6 +3432,69 @@ function searchNamed(res) {
       } catch {}
     }
     return new Response(out, { status: res.status, statusText: res.statusText, headers: res.headers })
+  })
+}
+
+// trialNamed is a gift's answer with its model said as the picker lists it
+// (GLM-5.3-Flash-Trial): the gift answers under the plain name, as the coding
+// plan does, so the Usage page, the sessions and the request log named the
+// plan's model whichever route served it, and a user with free first on
+// could not tell whether the free quota was spent (WJaunita45604 on X). A
+// failed answer, or a body that is not JSON or an event stream, goes on as it
+// came.
+function trialNamed(res, name) {
+  if (!res.body || res.status >= 400) return res
+  const type = res.headers.get("content-type") ?? ""
+  const set = (d) => {
+    if (d && typeof d === "object") {
+      if (typeof d.model === "string") d.model = name
+      if (typeof d.message?.model === "string") d.message.model = name
+      return true
+    }
+    return false
+  }
+  const line = (l) => {
+    if (!l.startsWith("data:") || !l.includes('"model"')) return l
+    try {
+      const d = JSON.parse(l.slice(5))
+      return set(d) ? "data: " + JSON.stringify(d) : l
+    } catch {
+      return l
+    }
+  }
+  const h = new Headers(res.headers)
+  if (type.includes("text/event-stream")) {
+    const dec = new TextDecoder()
+    const enc = new TextEncoder()
+    let held = ""
+    const body = res.body.pipeThrough(
+      new TransformStream({
+        transform(chunk, ctl) {
+          held += dec.decode(chunk, { stream: true })
+          const i = held.lastIndexOf("\n")
+          if (i < 0) return
+          ctl.enqueue(enc.encode(held.slice(0, i + 1).split("\n").map(line).join("\n")))
+          held = held.slice(i + 1)
+        },
+        flush(ctl) {
+          held += dec.decode()
+          if (held) ctl.enqueue(enc.encode(line(held)))
+        },
+      }),
+    )
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: h })
+  }
+  if (!type.includes("json")) return res
+  return res.text().then((text) => {
+    let out = text
+    if (text.includes('"model"')) {
+      try {
+        const v = JSON.parse(text)
+        if (set(v)) out = JSON.stringify(v)
+      } catch {}
+    }
+    h.delete("content-length")
+    return new Response(out, { status: res.status, statusText: res.statusText, headers: h })
   })
 }
 
@@ -2544,7 +3670,7 @@ function sessionOf(id, device) {
 
 // ---- the plugin ------------------------------------------------------------------
 
-// ---- tools -------------------------------------------------------------------------
+// ---- tools (this fork) --------------------------------------------------------------
 
 // magpieHome is where magpie keeps its own files: ~/.config/magpie, or
 // %APPDATA%\magpie on Windows when it is not there; MAGPIE_HOME overrides
@@ -2605,9 +3731,10 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
     authorize: () => authorize(site, log),
   })
   return {
-    // ZCode's gifts, as tools magpie offers every agent: what ZCode is
-    // holding, and claiming it. The claim goes through the same daily claim
-    // the check-in runs, so a gift is claimed without opening anything.
+    // ZCode's gifts, as tools magpie offers every agent (this fork): what
+    // ZCode is holding across every signed-in account, and claiming it. The
+    // claim goes through the same daily claim the check-in runs, captcha
+    // solved the same way.
     tool: {
       zcode_gifts: {
         description:
@@ -2643,7 +3770,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
       zcode_claim_gifts: {
         description:
           "Claims every ZCode gift plan ZCode is holding for every signed-in account, through the same daily claim magpie's check-in runs. " +
-          "Where a claim needs ZCode's captcha and an attestation was submitted for the account, it goes with it. " +
+          "A claim ZCode guards with its security check is solved here the way the app passes it. " +
           "Answers which account got which plan; nothing to claim is not an error.",
         args: {
           type: "object",
@@ -2668,7 +3795,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             }
             let r
             try {
-              r = await claimDaily(s)
+              r = await claimDaily(s, client)
             } catch (e) {
               results.push({ account: a.id, outcome: "failed", error: e?.message ?? String(e) })
               continue
@@ -2710,7 +3837,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
         const s = await located(stateOf(auth))
         if (!s) return provider.models
         const { start, gift: known } = await plansOf(s).catch(() => ({ start: false, gift: null }))
-        const gift = start ? await startPlan(s.jwt, s.device).catch(() => null) : known
+        const gift = start ? await aloneGift(s) : known
         const base = start ? START_BASE : s.base
         const cfg = await zcodeConfig().catch(() => null)
         let ms = modelsOf(cfg, planID(base))
@@ -2740,7 +3867,11 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
           }
           const id = giftID(raw)
           if (out[id]) continue
-          out[id] = model({ ...about(raw), id }, url)
+          // a trial entry is the gift's, which costs nothing: marked free,
+          // so magpie reads a GLM Coding Plan model's weekly or monthly
+          // limit (1310) as that model's, and the account's trial entries,
+          // spent from the gift's own buckets, are still asked (plugins#438)
+          out[id] = { ...model({ ...about(raw), id }, url), free: true }
         }
         // a fallback tells magpie to keep the list it was told last, which
         // predates the gift read just made: an account whose gift lists
@@ -2754,13 +3885,11 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
       provider: PROVIDER,
       // a plan serves one account a few requests at a time: magpie's own
       // field, so its queue spaces what the agents ask for before the vendor
-      // sees it. This is a default, not a cap the plugin enforces — a plan's
-      // own cap follows its tier (Max > Pro > Lite) and the time of day, and
-      // a user who knows theirs can raise this on the account
+      // sees it. For the coding plan this is a default, not a cap the plugin
+      // enforces — its cap follows its tier (Max > Pro > Lite) and the time
+      // of day, and a user who knows theirs can raise this on the account.
+      // The Start Plan has the plugin's own gate below it (startGate)
       maxConcurrency: DEFAULT_CONCURRENCY,
-      // how many accounts take requests at once, the others in reserve
-      // (DEFAULT_ACCOUNTS); a magpie that doesn't read it uses them all
-      maxAccounts: DEFAULT_ACCOUNTS,
       // magpie's own switches (OpenCode never reads auth.options), read at
       // each request through input.magpie
       options: [
@@ -2786,9 +3915,32 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
           baseURL: s0.base + "/v1",
           apiKey: s0.key || "zcode", // the fetch below puts the real one on
           async fetch(input, init) {
+            // a Start Plan request holds one of its account's slots
+            // (startSlot) until its answer has been read to the end
+            const own = {}
+            try {
+              return released(await serve(input, init, own), own.slot, own.signal)
+            } catch (e) {
+              own.slot?.release()
+              throw e
+            }
+          },
+        }
+        async function serve(input, init, own) {
             const auth = await getAuth()
-            const s = await located(stateOf(auth))
+            let s
+            try {
+              s = await located(stateOf(auth))
+            } catch (e) {
+              // the plan's key couldn't be read for the network: a wall,
+              // sent once (wallAnswer), not a 502 asked again (#1020)
+              if (e?.unreached) return kept(wallAnswer(e.message))
+              throw e
+            }
             if (!s) throw new Error("not signed in to ZCode")
+            // the account a Start Plan slot belongs to: its user id, which a
+            // renewed session keeps, before the key or session itself
+            const gateKey = String(auth?.uid || auth?.accountId || holdKey(s))
             let url = input instanceof Request ? input.url : String(input)
             const opts = input instanceof Request ? { method: input.method, headers: input.headers, body: input.body, signal: input.signal, duplex: "half", ...init } : { ...init }
             const { start: alone, gift: known } = await plansOf(s)
@@ -2805,9 +3957,15 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             // says it is spent can spend nothing and replay what was asked for
             let start = alone
             let orig, forcedGift = false, freeGift = false
+            // the gift's -Trial name while the gift is the route that answers
+            // (a free-first request replayed on the plan clears it)
+            let giftName = ""
             let asked = ""
             let renamed = false
-            const done = (res) => (renamed ? searchNamed(res) : res)
+            const done = (res) => {
+              if (giftName) res = trialNamed(res, giftName)
+              return renamed ? searchNamed(res) : res
+            }
             if (opts.body != null) {
               orig = opts.body = typeof opts.body === "string" ? opts.body : await new Response(opts.body).text()
               delete opts.duplex
@@ -2825,13 +3983,15 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 const raw = giftModel(gift, m)
                 const available = raw && giftUsable(s, gift, raw)
                 if (!available) {
-                  const error = { type: raw ? "rate_limit_error" : "invalid_request_error", message: raw ? `${giftRested(s, raw) ? `ZCode said the last request for ${raw} was over its quota, so it is not asked again for a minute: ` : ""}ZCode's limited quota for ${raw} is exhausted or temporarily unavailable` : `ZCode has no active limited quota for ${m}` }
+                  const held = raw ? [] : await unclaimed(s)
+                  const error = { type: raw ? "rate_limit_error" : "invalid_request_error", message: raw ? `${giftRested(s, raw) ? `ZCode said the last request for ${raw} was over its quota, so it is not asked again for a minute: ` : ""}ZCode's limited quota for ${raw} is exhausted or temporarily unavailable` : `ZCode has no active limited quota for ${m}${held.length ? `. ZCode holds ${held.join(", ")} for this account unclaimed: claim it in the ZCode app (its claim needs the app's security check), and ${m} spends it` : ""}` }
                   return kept(new Response(JSON.stringify({ type: "error", error }), { status: raw ? 429 : 400, headers: { "content-type": "application/json" } }))
                 }
                 orig = opts.body = JSON.stringify({ ...JSON.parse(orig), model: wireModel(raw) })
                 m = raw
                 forcedGift = true
-              } else if (!alone && !edgeHeld() && freeFirst(provider?.options) && s.jwt && known && giftUsable(s, known, m) && !giftSidelined(s, m)) {
+                giftName = giftID(raw)
+              } else if (!alone && !edgeHeld() && !busyHeld() && !startFull(gateKey) && !startFull(ADDRESS) && freeFirst(provider?.options) && s.jwt && known && giftUsable(s, known, m) && !giftSidelined(s, m)) {
                 // free first: the plain model spends the account's own live
                 // gift before it spends the coding plan, under the name the
                 // gift lists. The gift is the route's cache alone (a failed
@@ -2839,11 +3999,37 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 // the request on the plan with no read per request; a
                 // gift-only account is already on the gift and is left as
                 // it was. A refusal past this check is replayed on the plan
-                // in the same request (replayOnPlan below).
+                // in the same request (replayOnPlan below). A busy hold (or
+                // a block page) keeps the plain model off the gift: the
+                // coding plan is never held, and free first must not move
+                // the request onto a route the hold answers 429 without
+                // asking. Nor onto a gift whose slots are all taken
+                // (startFull): the plan serves it now, the gift only after
+                // the others.
                 const raw = giftNames(known).find((x) => x.toLowerCase() === m.toLowerCase())
                 orig = opts.body = JSON.stringify({ ...JSON.parse(orig), model: wireModel(raw) })
                 m = raw
                 freeGift = true
+                giftName = giftID(raw)
+              } else if (alone && /\/v1\/messages$/.test(new URL(url).pathname)) {
+                // a gift-only account's Start Plan serves the models its
+                // balance names, and ZCode's app offers only those
+                // (resolveStartPlanBalanceAvailability). Any other model
+                // spends none of the free quota, so it is not sent: an
+                // agent left on another model would be billed while the
+                // gift stayed unspent (bg5eau on X). The balance is the
+                // one the model list read (aloneSeen); a model it doesn't
+                // name has it read again before the refusal. One not read
+                // yet, one that fails, or one naming none leaves the
+                // request as it was.
+                const named = (ns) => ns.some((x) => x.toLowerCase() === m.toLowerCase())
+                const kept0 = aloneNames(s)
+                const names = kept0.length && !named(kept0) ? giftNames(await aloneGift(s)) : []
+                if (names.length && !named(names)) {
+                  const shown = uniqueModels(names.map(wireModel))
+                  const error = { type: "invalid_request_error", message: `ZCode's Start Plan on this account serves ${shown.join(", ")}; ${m} is not among them and would spend none of its free quota, so it was not sent. Pick ${shown.length > 1 ? "one of those" : shown[0]} for this account` }
+                  return kept(new Response(JSON.stringify({ type: "error", error }), { status: 400, headers: { "content-type": "application/json" } }))
+                }
               }
               start = alone || forcedGift || freeGift
             }
@@ -2874,6 +4060,9 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             // agent sent it, the plan's headers, the plan's own patience
             // (askBusy).
             const replayOnPlan = async () => {
+              // the gift is done with: its slot goes to the next request
+              own.slot?.release()
+              giftName = ""
               let u = askedUrl
               for (const b of [START_BASE, ZAI_BASE, BIGMODEL_BASE]) {
                 if (u.startsWith(b)) {
@@ -2890,12 +4079,40 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               h2.delete("content-length")
               opts.body = marked(JSON.stringify({ ...JSON.parse(orig), model: asked }), s.device, sid)
               delete opts.duplex
-              return askBusy(u, opts, h2)
+              // a plan the last usage read showed full isn't sent to: it
+              // would only refuse (#1020)
+              const full = planFullUntil(key)
+              if (full) return wallAnswer(`ZCode's ${SITES[s.site].name} GLM Coding Plan was full at its last read, until ${new Date(full).toISOString()}, so the request was not sent to it`)
+              try {
+                return await askBusy(u, opts, h2)
+              } catch (e) {
+                // a plan that can't be reached is a wall too, sent once; a
+                // caller's abort stays an abort
+                if (opts.signal?.aborted || !unreached(e)) throw e
+                return wallAnswer(`ZCode's ${SITES[s.site].name} GLM Coding Plan: ${e.message} — it could not be reached, so the request was not sent`)
+              }
             }
             // a block page held this computer off zcode.z.ai (edge): the
             // Start Plan and a picked gift are answered here; free first
-            // already left the gift for the plan
+            // already left the gift for the plan. Checked before the busy
+            // hold: an IP the firewall already refused keeps that behavior
+            // (the 405 magpie reads as the network's), hold or no hold.
             if (start && edgeHeld()) return kept(edgeHeldAnswer())
+            // a run of busy caps held this computer off zcode.z.ai before the
+            // edge firewall could block the IP: a held request is answered
+            // here, with a 429 magpie still reads as a rate limit
+            if (start && busyHeld()) return kept(busyHeldAnswer())
+            // the account's Start Plan slots (startGate): a request past them
+            // waits here for one rather than being sent to be refused
+            if (start) {
+              const got = await startSlots(gateKey, opts.signal)
+              own.signal = opts.signal
+              if (!got.release) return kept(startQueueAnswer(got.key))
+              own.slot = got
+              // a hold may have armed while it waited
+              if (edgeHeld()) return kept(edgeHeldAnswer())
+              if (busyHeld()) return kept(busyHeldAnswer())
+            }
             if (start) {
               if (jwtExpired(s.jwt)) throw new Error(EXPIRED)
               if (!s.jwt) throw new Error("ZCode's sign-in has no key; sign in again")
@@ -2907,6 +4124,8 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               if (opts.body != null) {
                 const text = orig ?? (typeof opts.body === "string" ? opts.body : await new Response(opts.body).text())
                 opts.body = dress(text, s.site, s.device, place, sid)
+                const q = queryOf(text, sid)
+                if (q) h.set("x-query-id", q)
                 delete opts.duplex
                 h.delete("content-length")
               }
@@ -2935,7 +4154,31 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             // the number declared above
             let res
             try {
-              res = await askBusy(url, opts, h)
+              // Only Start Plan caps count toward the firewall hold: the
+              // coding plan is served by another host and was never refused
+              // with the IP's 405.
+              res = await askBusy(url, opts, h, start ? () => busyCap(gateKey) : undefined)
+              // a cap this computer brought on itself, with others of the
+              // account in flight beside it, narrowed the account's gate:
+              // the request gives its slot back and waits, first in line,
+              // until one of those others has ended, then is sent again —
+              // queued, as ZCode's own client queues its subagents' caps,
+              // not failed. Free first's gift goes to the plan instead,
+              // which serves it now. The waits share one startGate.wait;
+              // each turn the gate is lower or the request is alone, where
+              // a cap is ZCode's or another client's and goes back as it
+              // did.
+              const until = Date.now() + startGate.wait
+              for (let turn = 0; res.requeue && !freeGift && turn < REQUEUE_MAX; turn++) {
+                own.slot?.release()
+                own.slot = null
+                const got = await startSlots(gateKey, opts.signal, { wait: until - Date.now(), front: true })
+                if (!got.release) return kept(startQueueAnswer(got.key, { refused: true }))
+                own.slot = got
+                if (edgeHeld()) return kept(edgeHeldAnswer())
+                if (busyHeld()) return kept(busyHeldAnswer())
+                res = await askBusy(url, opts, h, () => busyCap(gateKey))
+              }
             } catch (e) {
               // free first moved the request onto the gift, so a gift that
               // cannot be asked at all — the network, the host — is answered
@@ -2958,7 +4201,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 if (EDGE_PAGE.test(text)) edge.until = Date.now() + EDGE_HOLD
                 if (freeGift) {
                   restModel(false)
-                  return done(kept(await replayOnPlan()))
+                  return done(kept(await spentSaid(await replayOnPlan())))
                 }
                 if (s.key && !forcedGift) routes.delete(s.key + "\0" + s.jwt)
                 return kept(startBlocked(res, text))
@@ -2983,7 +4226,11 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               const json = (res.headers.get("content-type") ?? "").includes("application/json")
               if (res.status >= 400 || json) {
                 const text = await res.text()
-                const spent = spentUp(text, res.status)
+                // the hold's own answer (BUSY_HOLD_MARK) is a rate limit the
+                // gift never said: it passes through as it came and arms
+                // no rest
+                const held = res.headers.get(BUSY_HOLD_MARK) === "1"
+                const spent = !held && spentUp(text, res.status)
                 if (!spent && res.status < 400) return done(kept(res, text))
                 if (spent) rest(blocked, s.key + "\0" + s.jwt + "\0" + modelOf(orig).toLowerCase())
                 return spent && res.status < 400 ? kept(new Response(text, { status: 429, headers: res.headers })) : done(kept(res, text))
@@ -3003,42 +4250,25 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               if (res.status >= 400 || json) {
                 const text = await res.text()
                 const cap = busy(res.status, text)
-                const spent = !cap && spentUp(text, res.status)
+                // the hold's own answer is no spent answer either (see the
+                // -Trial path above)
+                const spent = !cap && res.headers.get(BUSY_HOLD_MARK) !== "1" && spentUp(text, res.status)
                 if (spent) {
                   restModel(true)
-                  return done(kept(await replayOnPlan()))
+                  return done(kept(await spentSaid(await replayOnPlan())))
                 }
                 if (res.status >= 400) {
                   if (!cap && (res.status === 401 || res.status === 403)) routes.delete(s.key + "\0" + s.jwt)
-                  return done(kept(await replayOnPlan()))
-                }
-                return done(kept(res, text))
-              }
-            }
-            // a gift-only account's plain model: the Start Plan answering
-            // 1005/1113 inside a 200 is the account having no gift to spend
-            // ("exceed quota limit" read as 余额已用尽 said nothing about why
-            // or what to do). The daily check-in claims the campaigns ZCode
-            // offers as they appear; until one lands, the account has
-            // nothing to spend, and magpie reads this as the account's quota
-            // exhausted.
-            if (start && !forcedGift && !freeGift) {
-              const json = (res.headers.get("content-type") ?? "").includes("application/json")
-              if (json) {
-                const text = await res.text()
-                if (spentUp(text, res.status) && res.status < 400) {
-                  let said = ""
-                  try { said = first(JSON.parse(text)?.msg, JSON.parse(text)?.error?.message) } catch {}
-                  const error = { type: "permission_error", message: `ZCode answered ${said || "exceed quota limit"} (1005): this account holds no gift plan right now — the daily check-in claims the campaigns ZCode offers (the Weekend Build, say) as they appear, and until one lands the account has nothing to spend` }
-                  return done(kept(new Response(JSON.stringify({ type: "error", error }), { status: 429, headers: res.headers })))
+                  return done(kept(await spentSaid(await replayOnPlan())))
                 }
                 return done(kept(res, text))
               }
             }
             // the plan's answer goes on as it came, the account kept: the
-            // built-in never marked a ZCode account lapsed nor cleared one
-            return done(kept(res))
-          },
+            // built-in never marked a ZCode account lapsed nor cleared one.
+            // A spent bucket's 200 says 429 (spentSaid), as a trial
+            // entry's does, so magpie rests the model, not the account
+            return done(kept(await spentSaid(res)))
         }
       },
       // the plan's allowance, as magpie's built-in showed it. Each read
@@ -3107,35 +4337,9 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
       // right away. See claimDaily.
       async checkin(getAuth) {
         try {
-          return await claimDaily(stateOf(await getAuth()))
+          return await claimDaily(stateOf(await getAuth()), client)
         } catch (e) {
           return { outcome: "failed", message: e?.message ?? String(e) }
-        }
-      },
-      // claimScene is the Aliyun captcha scene a page solves a guarded claim
-      // with, and submitClaimAttestation takes what its traceless check
-      // produced. magpie's page sandbox has no network of its own, so the
-      // page asks the window, the window asks here: the scene comes from
-      // ZCode's own client configs, and the captchaVerifyParam is kept
-      // against this account until the next claim spends it.
-      async claimScene(getAuth) {
-        const s = stateOf(await getAuth())
-        if (!s?.jwt) return { error: "not signed in to ZCode" }
-        try {
-          const c = await captchaConfig()
-          return c ? { ...c } : { error: "ZCode's captcha is off" }
-        } catch (e) {
-          return { error: e?.message ?? String(e) }
-        }
-      },
-      async submitClaimAttestation(getAuth, attestation) {
-        const s = stateOf(await getAuth())
-        if (!s?.jwt) return { error: "not signed in to ZCode" }
-        if (!putAttestation(s, attestation)) return { error: "no captchaVerifyParam" }
-        try {
-          return await claimDaily(s)
-        } catch (e) {
-          return { error: e?.message ?? String(e) }
         }
       },
       methods: [
@@ -3184,4 +4388,4 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
 // config sets what zcodeConfig has read, for tests: null is ZCode's config
 // out of reach, undefined forgets it
 const config = (cfg) => (cfgCache = cfg === undefined ? null : { cfg, at: Date.now() })
-export const _internal = { edge, EDGE_HOLD, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, claimDaily, claimOne, toClaim, touchPlans, captchaConfig, putAttestation, getAttestation, zcodeAccounts, magpieHome, signedIn, decrypt, openV2, spentUp, giftServes, modelOf, teamKeys, ownSignIn, stateOf, located, dress, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, DEFAULT_ACCOUNTS }
+export const _internal = { wallAnswer, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, claimOne, captchaScene, zcodeAccounts, magpieHome, signedIn, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots }
