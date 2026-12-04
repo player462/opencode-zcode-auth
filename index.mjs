@@ -17,7 +17,7 @@
 // plan, device id), `accountId` the account's email.
 
 //
-// This fork (player462/opencode-zcode-auth) adds four things upstream 0.1.74
+// This fork (player462/opencode-zcode-auth) adds four things upstream 0.1.77
 // leaves out: a guarded claim's Aliyun captcha is solved hands-free
 // (attest.mjs, said as it goes, per account and per plan), tools for any
 // agent to list and claim every account's gifts, a sign-in that keeps an
@@ -56,6 +56,23 @@ const SITES = {
   bigmodel: { name: "BigModel", api: BIGMODEL_API, base: BIGMODEL_BASE, subscribe: "bigmodel.cn/glm-coding" },
 }
 const siteOf = (s) => (s === "bigmodel" ? "bigmodel" : "zai")
+
+// LOGINS are the ways into ZCode's sign-in flow (cli/init's provider), each
+// with the site whose plans it reaches. ZCode 3.18 signs China in on Z.ai's
+// China site, zchat.z.ai (zai_cn), a sign-in of its own apart from Z.ai's
+// chat.z.ai: its own OAuth token is for no plan, and the plans it reaches
+// are BigModel's, through the BigModel account ZCode links to it by phone
+// number (zai-org/ZCode docs/zcode-login-rework.md; its Start Plan family
+// is BigModel's too). BigModel's own sign-in (bigmodel.cn) is the one
+// ZCode 3.17 had for China.
+const LOGINS = {
+  zai: { site: "zai", name: "Z.ai", host: "chat.z.ai" },
+  zai_cn: { site: "bigmodel", name: "Z.ai China (国内)", host: "zchat.z.ai" },
+  bigmodel: { site: "bigmodel", name: "BigModel", host: "bigmodel.cn" },
+}
+const loginOf = (l) => (l in LOGINS ? l : "zai")
+// labelOf is a login's own-plan sign-in, as it is listed
+const labelOf = (login) => `ZCode: ${LOGINS[login].name}${login === "bigmodel" ? " (智谱)" : ""} GLM Coding Plan`
 
 const platform = () => `${process.platform}-${process.arch}` // darwin-arm64, win32-x64, linux-x64, as ZCode names them
 const uuid = () => crypto.randomUUID()
@@ -389,8 +406,52 @@ function teamHeaders(base, org, project) {
 const keysURL = (root, org, project) =>
   `${root}/api/biz/v1/organization/${encodeURIComponent(org)}/projects/${encodeURIComponent(project)}/api_keys`
 
+// CODING_PLAN_SCENE is the usageScene ZCode makes its keys with: 1, a
+// coding plan's (API_KEY_USAGE_SCENE.CODING_PLAN in zai-org/ZCode
+// packages/shared/src/api-key-usage-scene.ts; 2 is pay as you go).
+const CODING_PLAN_SCENE = 1
+
+// CopyRefused is a key whose secret the site won't give: its copy answered
+// 403 (BigModel's 「请求地址不允许访问」, Eliot on Discord, 12-03), while the
+// same sign-in listed the project's keys a moment before. ZCode itself
+// stopped reading the secret in 4.0 (docs/model-provider-project-access-token.md:
+// "删除 Copy Secret"): it trades the key's id for a short-lived project
+// token (projectToken) each time, and so does this, then.
+class CopyRefused extends Error {
+  constructor(apiKeyId, message) {
+    super(message)
+    this.apiKeyId = apiKeyId
+  }
+}
+
+// bare is a sign-in's token without its "Bearer ".
+const bare = (t) => String(t ?? "").trim().replace(/^Bearer\s+/i, "")
+
+// projectToken is a project access token for the key apiKeyId, as ZCode 4.0
+// asks one (ProjectAccessTokenClient in zai-org/ZCode
+// packages/shared/src/project-access-token-client.ts): POSTed to the key's
+// access_tokens with the sign-in's token as a Bearer, for either site, and
+// sent where the key went. { key, exp, renew }: exp is when it ends, renew
+// two minutes before, as ZCode renews it; enable false is a token turned
+// off, said so.
+async function projectToken(origin, org, project, apiKeyId, token, signal) {
+  const asked = Date.now()
+  const d = await call("POST", `${keysURL(origin, org, project)}/${encodeURIComponent(apiKeyId)}/access_tokens`, {
+    auth: "Bearer " + bare(token),
+    body: { clientType: "zcode", clientVersion: APP_VERSION },
+    signal,
+  })
+  if (d && d.enable === false) throw new ZError("the plan's project token is turned off", 200)
+  const key = first(d?.accessToken)
+  const exp = Math.min(...[Number(d?.expiresAt) * 1000, asked + Number(d?.expiresIn) * 1000].filter((n) => Number.isFinite(n) && n > 0))
+  if (!key || !Number.isFinite(exp) || exp <= Date.now()) throw new ZError("no project token", 200)
+  return { key, exp, renew: Math.max(asked, exp - 120_000) }
+}
+
 // projectKey finds the project's key named want.name (of want.keyType, when
 // given), makes it when it isn't there and reads its secret: `<id>.<secret>`.
+// A key made is made for the coding plan (CODING_PLAN_SCENE), as ZCode
+// makes it. A secret refused is CopyRefused.
 async function projectKey(site, keys, auth, headers, want) {
   const name = SITES[site].name
   let list
@@ -406,7 +467,7 @@ async function projectKey(site, keys, auth, headers, want) {
   }
   if (!id) {
     try {
-      id = first((await call("POST", keys, { auth, headers, body: want }))?.apiKey)
+      id = first((await call("POST", keys, { auth, headers, body: { ...want, usageScene: CODING_PLAN_SCENE } }))?.apiKey)
     } catch (e) {
       throw new Error(`${name} API key: ${e.message}`)
     }
@@ -416,6 +477,7 @@ async function projectKey(site, keys, auth, headers, want) {
     try {
       secret = first((await call("GET", `${keys}/copy/${encodeURIComponent(id)}`, { auth, headers }))?.secretKey)
     } catch (e) {
+      if (e?.status === 403) throw new CopyRefused(id, `${name} API key: ${e.message}`)
       throw new Error(`${name} API key: ${e.message}`)
     }
   }
@@ -429,17 +491,32 @@ const teamKeys = new Map()
 async function teamKey(s) {
   if (s.key) return s.key
   const id = [s.token, s.org, s.project].join("\0")
+  const site = s.base.includes("bigmodel.cn") ? "bigmodel" : "zai"
   const got = teamKeys.get(id)
+  if (got?.loc) {
+    // its secret refused before: its project token (located)
+    Object.assign(s, { site, loc: got.loc })
+    await located(s)
+    return s.key
+  }
   if (got && (!got.err || Date.now() - got.at < 60_000)) {
     if (got.err) throw got.err
     return got.key
   }
-  const site = s.base.includes("bigmodel.cn") ? "bigmodel" : "zai"
   try {
     const key = await projectKey(site, keysURL(SITES[site].api, s.org, s.project), s.token, teamHeaders(s.base, s.org, s.project), { name: "zcode-team-api-key", keyType: 2 })
     teamKeys.set(id, { key, at: Date.now() })
     return key
   } catch (e) {
+    // a secret refused: the key's project token, renewed as it runs out
+    // (located); the caller keeps the location, never the token
+    if (e instanceof CopyRefused) {
+      const loc = { origin: SITES[site].api, org: s.org, project: s.project, apiKeyId: e.apiKeyId, pat: true }
+      teamKeys.set(id, { loc, at: Date.now() })
+      Object.assign(s, { site, loc })
+      await located(s)
+      return s.key
+    }
     const err = new Error(`ZCode's team plan: ${e.message} — sign in to ZCode again`)
     teamKeys.set(id, { err, at: Date.now() })
     throw err
@@ -1511,10 +1588,17 @@ async function mintKey(site, root, auth, info) {
     }
   }
   if (!org) throw new Error(`this ${SITES[site].name} account has no project for an API key`)
-  const key = await projectKey(site, keysURL(root, org, proj), auth, undefined, { name: "zcode-api-key" })
-  const s = { key, base: SITES[site].base }
+  let s
   try {
-    return { s, plan: await plan(s) }
+    s = { key: await projectKey(site, keysURL(root, org, proj), auth, undefined, { name: "zcode-api-key" }), base: SITES[site].base }
+  } catch (e) {
+    if (!(e instanceof CopyRefused)) throw e
+    // the key's secret refused: the sign-in keeps where the key is, and
+    // its project token is asked for each time (located), as ZCode does
+    s = { key: "", base: SITES[site].base, site, token: bare(auth), loc: { origin: root, org, project: proj, apiKeyId: e.apiKeyId, pat: true } }
+  }
+  try {
+    return { s, plan: await plan(await located({ ...s })) }
   } catch (e) {
     throw new Error(`GLM Coding Plan: ${e.message}`)
   }
@@ -1547,12 +1631,22 @@ async function teamSignIn(site, root, auth, info) {
       continue
     }
     let key
+    let loc
     try {
       key = await projectKey(site, keysURL(root, p.org, p.project), auth, teamHeaders(base, p.org, p.project), { name: "zcode-team-api-key", keyType: 2 })
     } catch (e) {
-      return { err: `the team's GLM Coding Plan: ${e.message}`, why: `the team's GLM Coding Plan: ${e.message}` }
+      // a secret refused: the seat's project token, as the account's own (mintKey)
+      if (e instanceof CopyRefused) {
+        key = ""
+        loc = { origin: root, org: p.org, project: p.project, apiKeyId: e.apiKeyId, pat: true }
+        try {
+          await located({ site, token: auth, loc })
+        } catch (e2) {
+          return { err: `the team's GLM Coding Plan: ${e2.message}`, why: `the team's GLM Coding Plan: ${e2.message}` }
+        }
+      } else return { err: `the team's GLM Coding Plan: ${e.message}`, why: `the team's GLM Coding Plan: ${e.message}` }
     }
-    return { s: { key, base, token: auth, org: p.org, project: p.project }, plan: first(d.productName, "GLM Coding Team") }
+    return { s: { key, base, token: auth, org: p.org, project: p.project, ...(loc ? { site, loc } : {}) }, plan: first(d.productName, "GLM Coding Team") }
   }
   if (why) return { err: why, why }
   const err = `the team's GLM Coding Plan: ${last || "no seat on it"}`
@@ -1565,12 +1659,17 @@ async function teamSignIn(site, root, auth, info) {
 // (onTeam), it is the team seat alone, as ZCode's plan picker gives a team
 // plan beside the account's own (a "team-coding-plan" selection): an
 // account with both is signed in to each as an account of its own (#285).
-async function signedIn(site, token, jwt, device, onTeam = false) {
+async function signedIn(site, token, jwt, device, onTeam = false, login = site) {
   const name = SITES[site].name
   const root = SITES[site].api
   let s = null
   let err = null
   let team = ""
+  // a China sign-in with no BigModel account linked (a phone number new
+  // to BigModel) has no plan but ZCode's Start Plan
+  const unlinked = !token && login === "zai_cn" ? `this ${LOGINS[login].name} account has no BigModel account linked, so no GLM Coding Plan of its own or a team's` : ""
+  const subscribe = unlinked ? `subscribe at ${SITES[site].subscribe} with the same phone number, then sign in again` : ""
+  if (unlinked && onTeam) throw new Error(`${unlinked} — ${subscribe}`)
   if (onTeam) {
     const auth = await bizAuth(site, token)
     let info
@@ -1581,26 +1680,28 @@ async function signedIn(site, token, jwt, device, onTeam = false) {
     }
     const t = await teamSignIn(site, root, auth, info)
     if (t.s) return { ...t.s, jwt, plan: t.plan }
-    if (t.none) throw new Error(`this ${name} account has no seat on a team's GLM Coding Plan — sign in with "ZCode: ${name} GLM Coding Plan" for its own plan`)
+    if (t.none) throw new Error(`this ${name} account has no seat on a team's GLM Coding Plan — sign in with "${labelOf(login)}" for its own plan`)
     throw new Error(t.why ?? t.err)
   }
-  try {
-    const auth = await bizAuth(site, token)
-    let info
+  if (!unlinked) {
     try {
-      info = await call("GET", root + "/api/biz/customer/getCustomerInfo", { auth })
+      const auth = await bizAuth(site, token)
+      let info
+      try {
+        info = await call("GET", root + "/api/biz/customer/getCustomerInfo", { auth })
+      } catch (e) {
+        throw new Error(`${name} account: ${e.message}`)
+      }
+      const own = await mintKey(site, root, auth, info).catch((e) => ({ e }))
+      if (own.e) err = own.e
+      else if (own.plan) return { ...own.s, jwt, plan: own.plan }
+      else s = own.s
+      const t = await teamSignIn(site, root, auth, info)
+      if (t.s) return { ...t.s, jwt, plan: t.plan }
+      team = t.why ?? ""
     } catch (e) {
-      throw new Error(`${name} account: ${e.message}`)
+      err = e
     }
-    const own = await mintKey(site, root, auth, info).catch((e) => ({ e }))
-    if (own.e) err = own.e
-    else if (own.plan) return { ...own.s, jwt, plan: own.plan }
-    else s = own.s
-    const t = await teamSignIn(site, root, auth, info)
-    if (t.s) return { ...t.s, jwt, plan: t.plan }
-    team = t.why ?? ""
-  } catch (e) {
-    err = e
   }
   let berr = null
   if (jwt) {
@@ -1627,6 +1728,8 @@ async function signedIn(site, token, jwt, device, onTeam = false) {
       }
     }
   }
+  if (unlinked && berr) throw new Error(`${unlinked}, and ZCode's Start Plan could not be read: ${berr.message}`)
+  if (unlinked) throw new Error(`${unlinked}, and ZCode's Start Plan has ended or was never started — ${subscribe}`)
   if (team && berr) throw new Error(`${team}; ZCode's Start Plan: ${berr.message}`)
   if (team) throw new Error(team)
   if (err && berr) throw new Error(`${err.message}; ZCode's Start Plan: ${berr.message}`)
@@ -1655,12 +1758,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // authorize opens ZCode's sign-in flow on site; its callback polls it.
 // onTeam signs in to the account's seat on a team's plan, named apart from
 // the account's own plan (the host keeps one entry per account name).
-async function authorize(site, log, onTeam = false) {
+async function authorize(login, log, onTeam = false) {
+  login = loginOf(login)
+  const { site, name } = LOGINS[login]
   const poll = "Bearer " + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")
   const device = uuid()
   let flow
   try {
-    flow = await call("POST", ZCODE + "/api/v1/oauth/cli/init", { auth: poll, body: { provider: site }, device })
+    flow = await call("POST", ZCODE + "/api/v1/oauth/cli/init", { auth: poll, body: { provider: login }, device })
   } catch (e) {
     throw new Error(`ZCode sign-in: ${e.message}`)
   }
@@ -1670,13 +1775,15 @@ async function authorize(site, log, onTeam = false) {
   } catch {}
   if (!flow?.flow_id || u?.protocol !== "https:") throw new Error("ZCode gave no sign-in page")
   // where Z.ai or BigModel sends the browser back, as ZCode sets it (BigModel's page names it redirect)
-  const back = `${ZCODE}/app/oauth/login?` + new URLSearchParams({ redirect: "zcode://oauth/callback", app_version: APP_VERSION })
-  u.searchParams.set(site === "bigmodel" ? "redirect" : "redirect_uri", back)
+  // (and the China sign-in's names itself, so the page sends its code to
+  // zai_cn's callback, as ZCode's startOAuthWithPolling does)
+  const back = `${ZCODE}/app/oauth/login?` + new URLSearchParams({ redirect: "zcode://oauth/callback", app_version: APP_VERSION, ...(login === "zai_cn" ? { provider: login } : {}) })
+  u.searchParams.set(login === "bigmodel" ? "redirect" : "redirect_uri", back)
   const interval = Math.max(Number(flow.poll_interval_sec) || 0, 1) * 1000
   const deadline = Number(flow.expires_at) > 0 ? Number(flow.expires_at) * 1000 : Date.now() + 5 * 60_000
   return {
     url: u.toString(),
-    instructions: `Sign in to ${SITES[site].name} in the browser; this finishes on its own.`,
+    instructions: `Sign in to ${name} (${LOGINS[login].host}) in the browser; this finishes on its own.`,
     method: "auto",
     async callback() {
       const fail = (msg) => (log(msg), { type: "failed", error: msg })
@@ -1690,14 +1797,17 @@ async function authorize(site, log, onTeam = false) {
           if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) return fail("ZCode sign-in: " + e.message)
           continue // a hiccup: ask again
         }
-        const token = site === "bigmodel" ? first(got.bigmodel?.access_token, got.bigmodel?.accessToken) : first(got.zai?.access_token)
-        if (got.status === "ready" && !token) return fail(`${SITES[site].name} sign-in: the poll answered ready without an OAuth access token; sign in again`)
+        // the China sign-in's plans are its linked BigModel account's, whose
+        // token comes beside zai's (none when it has no BigModel account)
+        const token = login === "zai" ? first(got.zai?.access_token) : first(got.bigmodel?.access_token, got.bigmodel?.accessToken)
+        if (got.status === "ready" && login === "zai_cn" && !first(got.token)) return fail(`${name} sign-in: the poll answered ready without ZCode's session token; sign in again`)
+        if (got.status === "ready" && !token && login !== "zai_cn") return fail(`${name} sign-in: the poll answered ready without an OAuth access token; sign in again`)
         if (got.status === "pending" || !got.status) continue
-        if (got.status === "failed") return fail(`the sign-in was declined on ${SITES[site].name}`)
-        if (got.status !== "ready" || !token) return fail("ZCode sign-in: unexpected answer " + got.status)
+        if (got.status === "failed") return fail(`the sign-in was declined on ${name}`)
+        if (got.status !== "ready" || (!token && login !== "zai_cn")) return fail("ZCode sign-in: unexpected answer " + got.status)
         let s
         try {
-          s = await signedIn(site, token, first(got.token), device, onTeam)
+          s = await signedIn(site, token, first(got.token), device, onTeam, login)
         } catch (e) {
           return fail(e.message)
         }
@@ -2232,6 +2342,32 @@ function readJSON(path) {
   }
 }
 
+// familyToken is the business token ZCode holds for a plan family, and the
+// account it names: the family's own sign-in's; or, for BigModel while
+// ZCode is signed in on its China sign-in (zai_cn), the BigModel account
+// ZCode linked to it, kept in oauth:linked_bigmodel while it is bound to
+// the signed-in user (oauthCredentialRepo's materialFromSnapshot). The
+// China sign-in's own token is never a business token.
+function familyToken(store, key, fam) {
+  const active = first(decrypt(key, store["oauth:active_provider"]))
+  if (fam === "bigmodel" && active === "zai_cn") {
+    let linked, me
+    try {
+      linked = JSON.parse(decrypt(key, store["oauth:linked_bigmodel"]) ?? "null")
+      me = String(JSON.parse(decrypt(key, store["oauth:zai_cn:user_info"]) ?? "{}")?.id ?? "")
+    } catch {}
+    const token = first(linked?.accessToken)
+    if (token && me && String(linked?.userId ?? "") === me) return { token, ids: [first(linked?.customerId), me].filter(Boolean) }
+    return { token: "", ids: [] }
+  }
+  const token = first(decrypt(key, store[`oauth:${fam}:access_token`]))
+  let me = ""
+  try {
+    me = String(JSON.parse(decrypt(key, store[`oauth:${fam}:user_info`]) ?? "{}")?.id ?? "")
+  } catch {}
+  return { token, ids: me ? [me] : [] }
+}
+
 // ownTeam is the team plan ZCode switched to, when it did.
 function ownTeam(store, key) {
   const set = readJSON(join(settingDir(), "setting.json"))
@@ -2257,7 +2393,7 @@ function ownTeam(store, key) {
       }
     }
     if (!org || !project) continue
-    const tok = first(decrypt(key, store[`oauth:${fam}:access_token`]))
+    const tok = familyToken(store, key, fam).token
     if (!tok) continue
     // a stale token ZCode won't use either
     if (fam === "bigmodel" && first(decrypt(key, store.zcodejwttoken)) === tok) continue
@@ -2319,13 +2455,9 @@ function ownLocation(store, key) {
     found.push({ site: at[1], origin: typeof at[0] === "string" ? at[0] : "", account: String(at[2] ?? ""), org, project, apiKeyId })
   }
   for (const site of fams) {
-    const token = first(decrypt(key, store[`oauth:${site}:access_token`]))
+    const { token, ids } = familyToken(store, key, site)
     if (!token) continue
-    let me = ""
-    try {
-      me = String(JSON.parse(decrypt(key, store[`oauth:${site}:user_info`]) ?? "{}")?.id ?? "")
-    } catch {}
-    const mine = found.filter((l) => l.site === site && (!me || l.account === me))
+    const mine = found.filter((l) => l.site === site && (!ids.length || ids.includes(l.account)))
     if (!mine.length) continue
     const l = mine[0]
     // the origin ZCode asked, when it is the site's own; else the site's API
@@ -2354,25 +2486,48 @@ function ownLocation(store, key) {
 // before is thrown marked unreached, which serve answers as a wall
 // (wallAnswer): it is the network, not the sign-in, so it says nothing of
 // signing in again.
+//
+// A location whose secret the site refuses (403, CopyRefused), or one a
+// sign-in here kept for that (loc.pat), gets the key's project token
+// instead (projectToken), as ZCode 4.0 does for every key: kept until two
+// minutes before it ends, and while a renewal can't reach the site, the
+// last one serves until its own end.
 const locatedKeys = new Map()
 const lastKeys = new Map()
+const copyRefused = new Set() // locations whose secret was refused, so their token is asked
 const KEY_READ_MS = 20_000
 async function located(s) {
   if (!s || s.key || !s.loc || !s.token) return s
   const l = s.loc
   const at = [s.site, l.origin, l.org, l.project, l.apiKeyId].join("\0")
-  const id = s.token + "\0" + at
+  const id = bare(s.token) + "\0" + at
   let got = locatedKeys.get(id)
-  if (!got || (got.err && Date.now() - got.at >= 60_000)) {
-    const auth = s.site === "zai" ? "Bearer " + s.token : s.token
-    try {
-      const secret = first((await call("GET", `${keysURL(l.origin, l.org, l.project)}/copy/${encodeURIComponent(l.apiKeyId)}`, { auth, signal: AbortSignal.timeout(KEY_READ_MS) }))?.secretKey)
-      got = secret ? { key: `${l.apiKeyId}.${secret}` } : { err: new Error("no secret for the key") }
-    } catch (e) {
-      got = e?.status === 404 ? { key: "" } : { err: e }
+  if (!got || (got.err && Date.now() - got.at >= 60_000) || (got.renew && Date.now() >= got.renew)) {
+    const was = got
+    const tok = bare(s.token)
+    const auth = s.site === "zai" ? "Bearer " + tok : tok
+    const signal = AbortSignal.timeout(KEY_READ_MS)
+    got = null
+    if (!l.pat && !copyRefused.has(at)) {
+      try {
+        const secret = first((await call("GET", `${keysURL(l.origin, l.org, l.project)}/copy/${encodeURIComponent(l.apiKeyId)}`, { auth, signal }))?.secretKey)
+        got = secret ? { key: `${l.apiKeyId}.${secret}` } : { err: new Error("no secret for the key") }
+      } catch (e) {
+        if (e?.status === 403) copyRefused.add(at)
+        else got = e?.status === 404 ? { key: "" } : { err: e }
+      }
+      if (got?.err && unreached(got.err) && lastKeys.get(at)) got.key = lastKeys.get(at)
+      else if (got && !got.err) lastKeys.set(at, got.key)
     }
-    if (got.err && unreached(got.err) && lastKeys.get(at)) got.key = lastKeys.get(at)
-    else if (!got.err) lastKeys.set(at, got.key)
+    if (!got) {
+      try {
+        got = await projectToken(l.origin, l.org, l.project, l.apiKeyId, tok, signal)
+      } catch (e) {
+        got = e?.status === 404 ? { key: "" } : { err: e }
+        // a renewal that never reached the site: the token it renews, to its end
+        if (unreached(e) && was?.exp > Date.now()) got = { key: was.key, exp: was.exp, renew: Math.min(was.exp, Date.now() + 5_000) }
+      }
+    }
     got.at = Date.now()
     locatedKeys.set(id, got)
   }
@@ -3725,10 +3880,10 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
   const freeFirst = (providerOptions) =>
     magpie?.options?.(PROVIDER)?.[FREE_FIRST] !== false &&
     (providerOptions?.freeFirst !== undefined ? providerOptions.freeFirst !== false : options?.freeFirst !== false)
-  const oauth = (site) => ({
+  const oauth = (login) => ({
     type: "oauth",
-    label: `ZCode: ${SITES[site].name}${site === "bigmodel" ? " (智谱)" : ""} GLM Coding Plan`,
-    authorize: () => authorize(site, log),
+    label: labelOf(login),
+    authorize: () => authorize(login, log),
   })
   return {
     // ZCode's gifts, as tools magpie offers every agent (this fork): what
@@ -3949,7 +4104,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             if (isTeam(s) && !key) {
               key = await teamKey(s)
               if (auth?.type === "oauth") {
-                const next = { ...auth, refresh: JSON.stringify({ ...s, key }), access: key }
+                const next = s.loc ? { ...auth, refresh: JSON.stringify({ ...s, key: "" }) } : { ...auth, refresh: JSON.stringify({ ...s, key }), access: key }
                 await client?.auth?.set?.({ path: { id }, body: next }).catch?.(() => {})
               }
             }
@@ -4307,7 +4462,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             if (!key) {
               key = await teamKey(s)
               if (auth?.type === "oauth") {
-                const next = { ...auth, refresh: JSON.stringify({ ...s, key }), access: key }
+                const next = s.loc ? { ...auth, refresh: JSON.stringify({ ...s, key: "" }) } : { ...auth, refresh: JSON.stringify({ ...s, key }), access: key }
                 await client?.auth?.set?.({ path: { id: provider?.id ?? PROVIDER }, body: next }).catch?.(() => {})
               }
             }
@@ -4344,6 +4499,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
       },
       methods: [
         oauth("zai"),
+        oauth("zai_cn"),
         oauth("bigmodel"),
         // a team's plan beside the account's own (#285): the sign-ins above
         // take the account's own plan when it has one
@@ -4357,11 +4513,12 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               message: "Where is the team's plan?",
               options: [
                 { label: "Z.ai", value: "zai", hint: "z.ai" },
+                { label: "Z.ai China (国内)", value: "zai_cn", hint: "zchat.z.ai" },
                 { label: "BigModel (智谱)", value: "bigmodel", hint: "bigmodel.cn" },
               ],
             },
           ],
-          authorize: (inputs) => authorize(inputs?.site === "bigmodel" ? "bigmodel" : "zai", log, true),
+          authorize: (inputs) => authorize(inputs?.site, log, true),
         },
         { type: "oauth", label: "ZCode app's sign-in", authorize: async () => asZCode() },
         {
@@ -4388,4 +4545,4 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
 // config sets what zcodeConfig has read, for tests: null is ZCode's config
 // out of reach, undefined forgets it
 const config = (cfg) => (cfgCache = cfg === undefined ? null : { cfg, at: Date.now() })
-export const _internal = { wallAnswer, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, claimOne, captchaScene, zcodeAccounts, magpieHome, signedIn, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots }
+export const _internal = { wallAnswer, copyRefused, projectToken, CODING_PLAN_SCENE, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, claimOne, captchaScene, zcodeAccounts, magpieHome, signedIn, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots }

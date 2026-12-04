@@ -99,11 +99,12 @@ test("the team sign-in with no seat says so, and never falls back to the account
   expect(r.error).toContain("has no seat on a team's GLM Coding Plan")
 })
 
-test("the team sign-in asks which site, as the key sign-in does", async () => {
+// the China sign-in (zchat.z.ai) is a way in to BigModel's plans, a team's too
+test("the team sign-in asks which site, as the key sign-in does, and the China sign-in", async () => {
   const hooks = await ZCodeAuthPlugin({ client: { auth: { set: async () => {} } } })
   const m = hooks.auth.methods.find((x) => x.label === "ZCode: a team's GLM Coding Plan")
   expect(m.type).toBe("oauth")
-  expect(m.prompts.map((p) => [p.key, p.type, p.options.map((o) => o.value)])).toEqual([["site", "select", ["zai", "bigmodel"]]])
+  expect(m.prompts.map((p) => [p.key, p.type, p.options.map((o) => o.value)])).toEqual([["site", "select", ["zai", "zai_cn", "bigmodel"]]])
 })
 
 // wakkana on Discord (WorkBuddy's, the same here): the browser sign-in

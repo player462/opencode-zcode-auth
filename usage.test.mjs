@@ -311,7 +311,7 @@ test("a team seat: the team plan's windows, name, end and resets, its key found 
       { name: "ZCode gift plans (-Trial models) need ZCode's sign-in", used: 0, aside: true, display: "this sign-in has no ZCode session: sign in again" },
     ],
   })
-  expect(made).toEqual({ name: "zcode-team-api-key", keyType: 2 })
+  expect(made).toEqual({ name: "zcode-team-api-key", keyType: 2, usageScene: 1 })
   expect(sets.length).toBe(1)
   expect(sets[0].path).toEqual({ id: "zcode" })
   expect(sets[0].body.access).toBe("tk.ts")

@@ -48,6 +48,9 @@ afterEach(() => {
   globalThis.fetch = real
   got.length = 0
   answer = null
+  // a team seat's route, read once, would answer the next run's request
+  // without its balance read (plugins#1593)
+  _internal.routes.clear()
   _internal.edge.until = 0
   _internal.busyHold.until = 0
   _internal.busyHold.hits.length = 0

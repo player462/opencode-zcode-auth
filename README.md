@@ -3,10 +3,12 @@
 An OpenCode / [magpie](https://usemagpie.ai) provider plugin for **ZCode**
 (Z.ai and BigModel / 智谱 GLM Coding Plan).
 
-This is **upstream `@magpie-community/opencode-zcode-auth` 0.1.74 verbatim,
+This is **upstream `@magpie-community/opencode-zcode-auth` 0.1.77 verbatim,
 plus four things it leaves out**. Everything upstream — 0.1.72's enc:v2
-credential store, 0.1.74's ask-as-installed-ZCode versioning, the rate-limit
-holds, the concurrency work, all of it — is upstream's own code, unchanged.
+credential store, 0.1.74's ask-as-installed-ZCode versioning, 0.1.77's
+Z.ai China (国内) sign-in and project access tokens for a key whose secret
+the site won't copy, the rate-limit holds, the concurrency work, all of it —
+is upstream's own code, unchanged.
 
 1. **A guarded claim is solved hands-free.** ZCode guards claims with its
    Aliyun security check (`3007`); upstream deliberately leaves those to
@@ -57,6 +59,6 @@ solved — as soon as ZCode offers it.
 HOME=$(mktemp -d) bun test
 ```
 
-**305 tests pass**: upstream 0.1.74's own 298, plus 7 in `fork.test.mjs`
+**318 tests pass**: upstream 0.1.77's own 311, plus 7 in `fork.test.mjs`
 for the solver, the off switch, the per-plan param, the tools and the
 gift-pending sign-in.
