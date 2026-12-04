@@ -132,9 +132,16 @@ test("the defaults: two minutes, asked again after 4s, 6s and then every 10s, on
   expect(GAP).toBe(10_000)
 })
 
-test("the provider's editor has the switch, on", async () => {
+test("the provider's editor has the switch, on, and magpie keeps it: its key and words are as magpie takes them", async () => {
   const { hooks } = await rig(startAuth())
-  expect(hooks.auth.options.find((o) => o.key === "busyWait")?.default).toBe(true)
+  const option = hooks.auth.options.find((o) => o.key === "busy_wait")
+  expect(option?.default).toBe(true)
+  // magpie leaves out a switch whose key is not [a-z0-9_-], and cuts its
+  // words: a label at 60, a description at 300 (its plugin host, optionsOf)
+  expect(option.key).toMatch(/^[a-z0-9_-]{1,40}$/)
+  expect(option.label.length).toBeLessThanOrEqual(60)
+  expect(option.description.length).toBeLessThanOrEqual(300)
+  for (const words of [option.labels, option.descriptions]) for (const text of Object.values(words)) expect(text.length).toBeLessThanOrEqual(300)
 })
 
 test("a request refused as busy waits for its account, and is served by it", async () => {
@@ -231,21 +238,28 @@ test("off, it is upstream's: three asks and the 429", async () => {
   }
 })
 
-test("the provider's switch off is upstream's too, from magpie or the provider's options", async () => {
+test("the provider's switch off is upstream's too: magpie's switch, or busyWait: false in its options JSON", async () => {
   delete process.env.ZCODE_BUSY_WAIT // the default: on, unless a switch says otherwise
   BUSY_WAITS.splice(0, BUSY_WAITS.length, 1, 1)
   let n = 0
   answer = () => (++n <= 3 ? CAP() : OK())
-  // magpie's switch, as its editor writes it
-  let { opts } = await rig(startAuth(), { options: () => ({ busyWait: false }) })
+  // magpie's switch, as its editor writes it (busy_wait)
+  let { opts } = await rig(startAuth(), { options: () => ({ busy_wait: false }) })
   expect((await one(opts)).status).toBe(429)
-  // the provider config's own option
+  // the provider config's own options JSON (busyWait, as freeFirst is)
   n = 0
   got.length = 0
   const hooks = await ZCodeAuthPlugin({ client: { auth: { set: async () => {} } } })
   opts = await hooks.auth.loader(async () => startAuth(), { id: "zcode", options: { busyWait: false } })
   expect((await one(opts)).status).toBe(429)
   expect(messages().length).toBe(3) // counted from this request alone
+  // and the plugin's own option, as a JSON given to it
+  n = 0
+  got.length = 0
+  const own = await ZCodeAuthPlugin({ client: { auth: { set: async () => {} } } }, { busyWait: false })
+  opts = await own.auth.loader(async () => startAuth(), { id: "zcode" })
+  expect((await one(opts)).status).toBe(429)
+  expect(messages().length).toBe(3)
   // and on: the fourth ask is served
   n = 0
   got.length = 0

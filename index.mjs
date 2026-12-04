@@ -2948,7 +2948,10 @@ const BUSY_HINT =
 // it did, the hold stops the wait, and a wait that runs out goes back as
 // upstream's 429, said as what it was (waitedOut).
 const DEFAULT_BUSY_WAIT = 120_000
-const BUSY_WAIT = "busyWait"
+// magpie's switch in the provider's editor, where a key is [a-z0-9_-]; and
+// the same one in the provider's options JSON, spelled as freeFirst is
+const BUSY_WAIT = "busy_wait"
+const BUSY_WAIT_JSON = "busyWait"
 // the waits before each ask again past ZCode's own: the last, again and again
 const BUSY_WAIT_WAITS = [4000, 6000, 10_000]
 // one such ask at a time from this computer, each the next gap on: accounts
@@ -3990,7 +3993,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
     const seconds = Number(asked)
     if (asked && Number.isFinite(seconds)) return seconds > 0 ? seconds * 1000 : 0
     if (asked === "off" || asked === "false") return 0
-    const on = magpie?.options?.(PROVIDER)?.[BUSY_WAIT] !== false && (providerOptions?.busyWait !== undefined ? providerOptions.busyWait !== false : options?.busyWait !== false)
+    const on = magpie?.options?.(PROVIDER)?.[BUSY_WAIT] !== false && (providerOptions?.[BUSY_WAIT_JSON] !== undefined ? providerOptions[BUSY_WAIT_JSON] !== false : options?.[BUSY_WAIT_JSON] !== false)
     return on ? DEFAULT_BUSY_WAIT : 0
   }
   // a wait for a busy account is said to magpie's log for the plugin, as it
@@ -4185,13 +4188,13 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
         {
           key: BUSY_WAIT,
           label: "Wait for a busy account",
-          description: "When on, a request ZCode refuses as too many in progress on an account (code 3008) waits for that account, up to two minutes, asked again meanwhile, instead of going back as a rate limit that makes magpie take it to another account. Off: ZCode's own 1s and 2s re-asks, then back as a rate limit. ZCODE_BUSY_WAIT sets the seconds.",
+          description: "When on, a request ZCode refuses as too many in progress on an account (code 3008) waits for that account, up to two minutes, asked again meanwhile, instead of going back as a rate limit for another account. Off: ZCode's own 1s and 2s re-asks, then a rate limit. ZCODE_BUSY_WAIT sets the seconds.",
           labels: { zh: "账号忙时等待", "zh-TW": "帳號忙時等待", ja: "混雑しているアカウントを待つ", de: "Auf ein ausgelastetes Konto warten" },
           descriptions: {
             zh: "开启后，ZCode 以“进行中的请求过多”（code 3008）拒绝请求时，该请求会等待这个账号（最多两分钟，期间会再次尝试），而不是立刻以限流返回、让 magpie 换别的账号。关闭后：只按 ZCode 自己的 1 秒、2 秒重试，然后以限流返回。ZCODE_BUSY_WAIT 可设置等待的秒数。",
             "zh-TW": "開啟後，ZCode 以「進行中的請求過多」（code 3008）拒絕請求時，該請求會等待這個帳號（最多兩分鐘，期間會再次嘗試），而不是立刻以限流返回、讓 magpie 換別的帳號。關閉後：只按 ZCode 自己的 1 秒、2 秒重試，然後以限流返回。ZCODE_BUSY_WAIT 可設定等待的秒數。",
             ja: "オンにすると、ZCode が「進行中のリクエストが多すぎる」（code 3008）でリクエストを拒否したとき、すぐにレート制限として返して magpie に別のアカウントへ回させるのではなく、そのアカウントを待ちます（最大2分、その間もう一度聞きます）。オフの場合：ZCode 自身の1秒後と2秒後の再試行だけを行い、レート制限として返します。ZCODE_BUSY_WAIT で待つ秒数を指定できます。",
-            de: "Ist dies an, wartet eine Anfrage, die ZCode mit „zu viele laufende Anfragen“ (Code 3008) ablehnt, auf dieses Konto (bis zu zwei Minuten, unter erneutem Fragen), statt sofort als Ratenlimit zurückzugehen und magpie zu einem anderen Konto zu schicken. Aus: nur ZCodes eigene Nachfragen nach 1 s und 2 s, dann zurück als Ratenlimit. ZCODE_BUSY_WAIT setzt die Sekunden.",
+            de: "Ist dies an, wartet eine Anfrage, die ZCode mit „zu viele laufende Anfragen“ (Code 3008) ablehnt, bis zu zwei Minuten auf dieses Konto, statt als Ratenlimit an ein anderes zu gehen. Aus: nur ZCodes Nachfragen nach 1 s und 2 s, dann als Ratenlimit zurück. ZCODE_BUSY_WAIT setzt die Sekunden.",
           },
           default: true,
         },

@@ -44,8 +44,9 @@ is upstream's own code, unchanged.
    ends; one that runs out goes back as upstream's 429, saying so; the
    firewall hold still stops it; a caller's abort ends it at once. Free
    first is as upstream: a busy gift is left for the plan at once. Switch:
-   **Wait for a busy account** in the provider's editor, or
-   `ZCODE_BUSY_WAIT=<seconds>` (`0` or `off` turns it off).
+   **Wait for a busy account** in the provider's editor (`busy_wait`), or
+   `ZCODE_BUSY_WAIT=<seconds>` (`0` or `off` turns it off); `busyWait: false`
+   in the provider's options JSON turns it off too.
 
 ## Install
 
