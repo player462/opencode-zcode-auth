@@ -1,6 +1,6 @@
 {
   "name": "opencode-zcode-auth",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "OpenCode provider plugin: signs in to Z.ai's, Z.ai China's (国内) or BigModel's (智谱) GLM Coding Plan as ZCode does, including team seats and ZCode's Start Plan, and claims its gift plans daily",
   "type": "module",
   "main": "./opencode.mjs",

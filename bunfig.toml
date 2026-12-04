@@ -1,0 +1,3 @@
+[test]
+# upstream's tests run with the fork's wait for a busy account off
+preload = ["./test.setup.mjs"]

@@ -4,7 +4,7 @@ An OpenCode / [magpie](https://usemagpie.ai) provider plugin for **ZCode**
 (Z.ai and BigModel / 智谱 GLM Coding Plan).
 
 This is **upstream `@magpie-community/opencode-zcode-auth` 0.1.77 verbatim,
-plus four things it leaves out**. Everything upstream — 0.1.72's enc:v2
+plus five things it leaves out**. Everything upstream — 0.1.72's enc:v2
 credential store, 0.1.74's ask-as-installed-ZCode versioning, 0.1.77's
 Z.ai China (国内) sign-in and project access tokens for a key whose secret
 the site won't copy, the rate-limit holds, the concurrency work, all of it —
@@ -31,6 +31,21 @@ is upstream's own code, unchanged.
 4. **A claim's why says what went wrong.** The app's own sentence rides
    beside the code ("The claim quota for this plan has run out." on a 1005,
    11-14); the check-in and the tools say that, not the bare vendor code.
+5. **A busy account is waited for, not left.** ZCode answers a request it
+   has no slot for with `3008` (「进行中的请求过多，请等待当前请求完成后重试」).
+   Upstream asks again after 1s and 2s, as ZCode's own client does, then
+   hands the request back as a 429 — which magpie reads as a rate limit and
+   takes to another account, where the whole context is read again, and
+   back when that one is busy too (12-05, one request here: four accounts
+   in 20 seconds, its first byte 94s late). The fork keeps asking, gently —
+   after 4s, 6s, then every 10s, one such ask at a time from the computer —
+   for up to two minutes, and the account the request was sent to serves
+   it. Each wait is said to the log (`zcode-busy`) as it begins and as it
+   ends; one that runs out goes back as upstream's 429, saying so; the
+   firewall hold still stops it; a caller's abort ends it at once. Free
+   first is as upstream: a busy gift is left for the plan at once. Switch:
+   **Wait for a busy account** in the provider's editor, or
+   `ZCODE_BUSY_WAIT=<seconds>` (`0` or `off` turns it off).
 
 ## Install
 
@@ -59,6 +74,9 @@ solved — as soon as ZCode offers it.
 HOME=$(mktemp -d) bun test
 ```
 
-**318 tests pass**: upstream 0.1.77's own 311, plus 7 in `fork.test.mjs`
-for the solver, the off switch, the per-plan param, the tools and the
-gift-pending sign-in.
+**333 tests pass**: upstream 0.1.77's own 311 — run as upstream behaves:
+`bunfig.toml` loads `test.setup.mjs`, which keeps the wait for a busy account
+off, and three of `checkin.test.mjs` are wrapped in `ZCODE_ATTEST=off` — plus
+7 in `fork.test.mjs` for the solver, the off switch, the per-plan param, the
+tools and the gift-pending sign-in, and 15 in `busy-wait.test.mjs` for the
+wait.

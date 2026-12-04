@@ -17,12 +17,13 @@
 // plan, device id), `accountId` the account's email.
 
 //
-// This fork (player462/opencode-zcode-auth) adds four things upstream 0.1.77
+// This fork (player462/opencode-zcode-auth) adds five things upstream 0.1.77
 // leaves out: a guarded claim's Aliyun captcha is solved hands-free
 // (attest.mjs, said as it goes, per account and per plan), tools for any
 // agent to list and claim every account's gifts, a sign-in that keeps an
-// account holding an unclaimed gift but no plan, and a per-plan why that
-// says what went wrong.
+// account holding an unclaimed gift but no plan, a per-plan why that
+// says what went wrong, and a request refused as busy waiting for its
+// account instead of going back as a rate limit.
 import { createDecipheriv, createHash } from "node:crypto"
 import { execFileSync, execSync } from "node:child_process"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
@@ -1754,6 +1755,21 @@ const uidOf = (u) => {
   return id === undefined || id === null ? "" : String(id).trim()
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+// idle is a sleep a caller's abort ends at once (this fork), throwing the
+// reason, as startSlot throws it
+const idle = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    const on = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", on)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.("abort", on, { once: true })
+    if (signal?.aborted) on()
+  })
 
 // authorize opens ZCode's sign-in flow on site; its callback polls it.
 // onTeam signs in to the account's seat on a team's plan, named apart from
@@ -2916,6 +2932,29 @@ const REQUEUE_MAX = 4
 const BUSY_HINT =
   "ZCode serves one account a few requests at a time and was still busy when asked again after 1s and 2s; run fewer agents or subagents on ZCode at once, or try again in a moment"
 
+// Past them a request still refused is not handed back at once (this fork):
+// it waits for the account, asking again gently while the wait lasts. ZCode's
+// own answer says as much (「进行中的请求过多，请等待当前请求完成后重试」),
+// and the 429 goes back to magpie as a rate limit, which takes the request
+// to another account: there the whole context is read again (a prompt cache
+// is the account's), and it comes back here when that account is busy too.
+// Nor is the gate enough: what keeps an account busy is not always one of
+// this computer's requests — a request cancelled here that ZCode is still
+// thinking through, another client on the account — and then the lane shows
+// nothing, so narrowed queues nothing and the lone request is refused three
+// times in three seconds. So (busyWaiting, askBusy): on for the provider's
+// switch (BUSY_WAIT) for DEFAULT_BUSY_WAIT, ZCODE_BUSY_WAIT's seconds
+// otherwise, off when either says so; a refusal still counts to the hold as
+// it did, the hold stops the wait, and a wait that runs out goes back as
+// upstream's 429, said as what it was (waitedOut).
+const DEFAULT_BUSY_WAIT = 120_000
+const BUSY_WAIT = "busyWait"
+// the waits before each ask again past ZCode's own: the last, again and again
+const BUSY_WAIT_WAITS = [4000, 6000, 10_000]
+// one such ask at a time from this computer, each the next gap on: accounts
+// waiting at once ask in turn, not together
+const busyWaitPace = { gap: 10_000, next: 0 }
+
 // startGate is the Start Plan's in-flight count per account. PR #395 measured
 // one Z.ai gift account at 3 of 12 parallel requests served in one run and 4
 // of 12 in another, so three are in flight at once, what magpie's queue sends
@@ -3280,12 +3319,18 @@ function busyAnswer(res, text) {
 // again (JJLIN070414 on X: two sessions on one account, each pair's second
 // request failed 429 where ZCode's own client queues it). The plan path's
 // patience, shared with free first's replay, whose plan has a cap of its own.
-async function askBusy(u, o, hs, onCap) {
+//
+// A request refused past those waits waits for the account instead (this
+// fork: busyWaiting, on while `patient` says so), and its wait is said as it
+// begins and as it ends.
+async function askBusy(u, o, hs, onCap, patient) {
   let res = await fetch(u, { ...o, headers: hs })
   let caps = 0
   for (let i = 0; res.status === 429; i++) {
     const text = await res.text()
     const cap = busy(429, text)
+    // the wait for the account counts from the request's first refusal (this fork)
+    if (cap && patient) patient.from ??= Date.now()
     // one request's refusals are one saturation signal, not one per ask
     if (cap && ++caps === 2 && onCap?.() === true) {
       res = busyAnswer(res, text)
@@ -3297,15 +3342,70 @@ async function askBusy(u, o, hs, onCap) {
     // woke from their wait after it. Keying on onCap keeps the coding plan
     // and free first's replay (no onCap) as they are.
     if (cap && onCap && busyHeld()) { res = busyHeldAnswer(); break }
-    if (!cap || i >= BUSY_WAITS.length) {
+    // past ZCode's own waits, the request waits for the account (this fork)
+    const waiting = cap ? busyWaiting(patient, i, o?.signal) : 0
+    if (!cap || (!waiting && i >= BUSY_WAITS.length)) {
       res = cap ? busyAnswer(res, text) : new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+      if (cap && patient?.waiting) res = await waitedOut(res, patient)
       break
     }
-    await sleep(BUSY_WAITS[i])
+    if (waiting) await waiting
+    else await sleep(BUSY_WAITS[i])
     if (onCap && busyHeld()) { res = busyHeldAnswer(); break }
     res = await fetch(u, { ...o, headers: hs })
   }
+  if (patient?.waiting) {
+    const took = lasted(Date.now() - patient.from)
+    busyWaitSaid(
+      patient,
+      res.status !== 429
+        ? `asked again ${took} after the first refusal, and answered (HTTP ${res.status})`
+        : res.headers.get(BUSY_HOLD_MARK) === "1"
+          ? `ZCode's firewall hold stopped the wait after ${took}`
+          : `still busy ${took} after the first refusal: the request goes back to magpie for another account`,
+    )
+  }
   return res
+}
+
+// busyWaiting is the wait for the account itself (this fork): askBusy calls
+// it for a refusal past ZCode's own waits and gets the abort-aware sleep
+// before the next ask, or 0 when there is none to make — the wait is off, or
+// over. The waits are BUSY_WAIT_WAITS', within the request's wait from its
+// first refusal (patient), and each ask takes its turn of busyWaitPace.
+function busyWaiting(patient, i, signal) {
+  if (!patient?.ms || Date.now() >= patient.from + patient.ms) return 0
+  if (i < BUSY_WAITS.length) return 0 // ZCode's own waits, as they are
+  const ms = Math.min(BUSY_WAIT_WAITS[Math.min(i - BUSY_WAITS.length, BUSY_WAIT_WAITS.length - 1)], patient.from + patient.ms - Date.now())
+  if (ms <= 0) return 0
+  const at = Math.max(Date.now() + ms, busyWaitPace.next)
+  if (at >= patient.from + patient.ms) return 0 // its turn would come past the wait
+  busyWaitPace.next = at + busyWaitPace.gap
+  if (!patient.waiting) {
+    patient.waiting = true
+    busyWaitSaid(patient, `ZCode says too many requests are in progress on this account: waiting for it, up to ${lasted(patient.ms)}`)
+  }
+  const nap = idle(at - Date.now(), signal)
+  // a wait the caller gives up on frees its turn
+  nap.catch(() => (busyWaitPace.next = Math.min(busyWaitPace.next, Date.now())))
+  return nap
+}
+
+// busyWaitSays says a wait for an account to the plugin's log: a request's
+// path has no client of its own, so ZCodeAuthPlugin sets it.
+let busyWaitSays = null
+const busyWaitSaid = (patient, line) => {
+  try {
+    busyWaitSays?.(`${patient.label ? `${patient.label}: ` : ""}${line}`)
+  } catch {}
+}
+
+// waitedOut is busyAnswer's 429 once the wait for the account ran out (this
+// fork): the vendor's words as they were, with what the wait did in place of
+// ZCode's own two re-asks. As BUSY_HINT, it names neither "plan" nor "limit".
+async function waitedOut(res, patient) {
+  const hint = `ZCode still had too many requests in progress on this account after waiting ${lasted(Date.now() - patient.from)}, so this request goes back to magpie for another account; run fewer agents or subagents on ZCode at once, or wait longer with ZCODE_BUSY_WAIT`
+  return new Response((await res.text()).split(BUSY_HINT).join(hint), { status: res.status, statusText: res.statusText, headers: res.headers })
 }
 
 function model(m, url) {
@@ -3880,6 +3980,26 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
   const freeFirst = (providerOptions) =>
     magpie?.options?.(PROVIDER)?.[FREE_FIRST] !== false &&
     (providerOptions?.freeFirst !== undefined ? providerOptions.freeFirst !== false : options?.freeFirst !== false)
+  // busyWaitOf is how long a request refused as busy waits for its account
+  // (this fork; askBusy's busyWaiting): DEFAULT_BUSY_WAIT while the switch
+  // is on — magpie's in the provider's editor (BUSY_WAIT, auth.options
+  // below), the plugin's own option under it, as freeFirst reads theirs —
+  // ZCODE_BUSY_WAIT's seconds when it names any, and none when either says so.
+  const busyWaitOf = (providerOptions) => {
+    const asked = (process.env.ZCODE_BUSY_WAIT ?? "").trim().toLowerCase()
+    const seconds = Number(asked)
+    if (asked && Number.isFinite(seconds)) return seconds > 0 ? seconds * 1000 : 0
+    if (asked === "off" || asked === "false") return 0
+    const on = magpie?.options?.(PROVIDER)?.[BUSY_WAIT] !== false && (providerOptions?.busyWait !== undefined ? providerOptions.busyWait !== false : options?.busyWait !== false)
+    return on ? DEFAULT_BUSY_WAIT : 0
+  }
+  // a wait for a busy account is said to magpie's log for the plugin, as it
+  // goes (this fork): a request's path has no client of its own
+  busyWaitSays = (line) => {
+    try {
+      client?.app?.log?.({ body: { service: "zcode-busy", level: "info", message: line } })
+    } catch {}
+  }
   const oauth = (login) => ({
     type: "oauth",
     label: labelOf(login),
@@ -4061,6 +4181,20 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
           },
           default: true,
         },
+        // this fork: a request refused as busy waits for its account
+        {
+          key: BUSY_WAIT,
+          label: "Wait for a busy account",
+          description: "When on, a request ZCode refuses as too many in progress on an account (code 3008) waits for that account, up to two minutes, asked again meanwhile, instead of going back as a rate limit that makes magpie take it to another account. Off: ZCode's own 1s and 2s re-asks, then back as a rate limit. ZCODE_BUSY_WAIT sets the seconds.",
+          labels: { zh: "账号忙时等待", "zh-TW": "帳號忙時等待", ja: "混雑しているアカウントを待つ", de: "Auf ein ausgelastetes Konto warten" },
+          descriptions: {
+            zh: "开启后，ZCode 以“进行中的请求过多”（code 3008）拒绝请求时，该请求会等待这个账号（最多两分钟，期间会再次尝试），而不是立刻以限流返回、让 magpie 换别的账号。关闭后：只按 ZCode 自己的 1 秒、2 秒重试，然后以限流返回。ZCODE_BUSY_WAIT 可设置等待的秒数。",
+            "zh-TW": "開啟後，ZCode 以「進行中的請求過多」（code 3008）拒絕請求時，該請求會等待這個帳號（最多兩分鐘，期間會再次嘗試），而不是立刻以限流返回、讓 magpie 換別的帳號。關閉後：只按 ZCode 自己的 1 秒、2 秒重試，然後以限流返回。ZCODE_BUSY_WAIT 可設定等待的秒數。",
+            ja: "オンにすると、ZCode が「進行中のリクエストが多すぎる」（code 3008）でリクエストを拒否したとき、すぐにレート制限として返して magpie に別のアカウントへ回させるのではなく、そのアカウントを待ちます（最大2分、その間もう一度聞きます）。オフの場合：ZCode 自身の1秒後と2秒後の再試行だけを行い、レート制限として返します。ZCODE_BUSY_WAIT で待つ秒数を指定できます。",
+            de: "Ist dies an, wartet eine Anfrage, die ZCode mit „zu viele laufende Anfragen“ (Code 3008) ablehnt, auf dieses Konto (bis zu zwei Minuten, unter erneutem Fragen), statt sofort als Ratenlimit zurückzugehen und magpie zu einem anderen Konto zu schicken. Aus: nur ZCodes eigene Nachfragen nach 1 s und 2 s, dann zurück als Ratenlimit. ZCODE_BUSY_WAIT setzt die Sekunden.",
+          },
+          default: true,
+        },
       ],
       async loader(getAuth, provider) {
         const s0 = stateOf(await getAuth())
@@ -4117,6 +4251,10 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             let giftName = ""
             let asked = ""
             let renamed = false
+            // the request's wait for a busy account (this fork: askBusy's
+            // busyWaiting): how long it lasts, from its first refusal, and
+            // the account it names
+            const patient = { ms: busyWaitOf(provider?.options), from: null, waiting: false, label: String(auth?.accountId ?? "") }
             const done = (res) => {
               if (giftName) res = trialNamed(res, giftName)
               return renamed ? searchNamed(res) : res
@@ -4239,7 +4377,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               const full = planFullUntil(key)
               if (full) return wallAnswer(`ZCode's ${SITES[s.site].name} GLM Coding Plan was full at its last read, until ${new Date(full).toISOString()}, so the request was not sent to it`)
               try {
-                return await askBusy(u, opts, h2)
+                return await askBusy(u, opts, h2, undefined, patient)
               } catch (e) {
                 // a plan that can't be reached is a wall too, sent once; a
                 // caller's abort stays an abort
@@ -4312,7 +4450,10 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               // Only Start Plan caps count toward the firewall hold: the
               // coding plan is served by another host and was never refused
               // with the IP's 405.
-              res = await askBusy(url, opts, h, start ? () => busyCap(gateKey) : undefined)
+              // Free first's gift is not waited for (this fork): the plan
+              // answers the request now (replayOnPlan), as upstream has it,
+              // and the plan's own cap is waited for there
+              res = await askBusy(url, opts, h, start ? () => busyCap(gateKey) : undefined, freeGift ? undefined : patient)
               // a cap this computer brought on itself, with others of the
               // account in flight beside it, narrowed the account's gate:
               // the request gives its slot back and waits, first in line,
@@ -4332,7 +4473,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 own.slot = got
                 if (edgeHeld()) return kept(edgeHeldAnswer())
                 if (busyHeld()) return kept(busyHeldAnswer())
-                res = await askBusy(url, opts, h, () => busyCap(gateKey))
+                res = await askBusy(url, opts, h, () => busyCap(gateKey), patient)
               }
             } catch (e) {
               // free first moved the request onto the gift, so a gift that
@@ -4545,4 +4686,4 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
 // config sets what zcodeConfig has read, for tests: null is ZCode's config
 // out of reach, undefined forgets it
 const config = (cfg) => (cfgCache = cfg === undefined ? null : { cfg, at: Date.now() })
-export const _internal = { wallAnswer, copyRefused, projectToken, CODING_PLAN_SCENE, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, claimOne, captchaScene, zcodeAccounts, magpieHome, signedIn, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots }
+export const _internal = { wallAnswer, copyRefused, projectToken, CODING_PLAN_SCENE, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, claimOne, captchaScene, zcodeAccounts, magpieHome, signedIn, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots, busyWaiting, DEFAULT_BUSY_WAIT, BUSY_WAIT_WAITS, busyWaitPace }

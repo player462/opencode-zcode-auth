@@ -1,4 +1,4 @@
-// What this fork adds to upstream 0.1.74: a claim ZCode guards with its
+// What this fork adds to upstream 0.1.77: a claim ZCode guards with its
 // security check is solved here — the scene's traceless check runs in a
 // real browser (attest.mjs, said as it goes, per account and per plan) —
 // and the tools that list and claim every account's gifts from one call.
