@@ -173,10 +173,22 @@ test("the tools list and claim every account's gift, per account", async () => {
     expect(g.accounts.find((a) => a.plans.length)?.plans[0].plan_id).toBe(WK)
     expect(g.accounts.find((a) => a.note)?.note).toContain("expired")
 
-    const c = await h.tool.zcode_claim_gifts.execute({})
+    // the claim says which account it is for, as magpie names it (not the
+    // sign-in's token, which is what it fell back to)
+    const said = []
+    const named = await ZCodeAuthPlugin({ client: { app: { log: ({ body }) => said.push(body.message) } } })
+    // guarded, so the claim says what it is doing for the account
+    resetDayAnswers?.()
+    const base = claimCalls().length
+    claimReply = (n) =>
+      n === base + 1
+        ? env(3007, "captcha verify failed", null, 400)
+        : env(0, "Plan claimed successfully.", { server_time: now, plan: { plan_id: WK, status: "active" } })
+    const c = await named.tool.zcode_claim_gifts.execute({})
     expect(c.claimed).toBe(1)
-    expect(claimCalls().length).toBe(1)
-    expect(JSON.parse(claimCalls()[0].body)).toEqual({ plan_id: WK })
+    expect(JSON.parse(claimCalls().at(-1).body)).toEqual({ plan_id: WK })
+    expect(said.length).toBeGreaterThan(0)
+    expect(said.every((line) => line.startsWith("[zcode] "))).toBe(true)
   } finally {
     delete process.env.MAGPIE_HOME
   }

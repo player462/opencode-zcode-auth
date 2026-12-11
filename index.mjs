@@ -4062,7 +4062,10 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
           const results = []
           for (const a of zcodeAccounts()) {
             if (want && !a.id.toLowerCase().includes(want)) continue
-            const s = stateOf(a.auth)
+            // named as magpie knows it (this fork): the claim says which
+            // account it is waiting for and which it claimed for
+            const s0 = stateOf(a.auth)
+            const s = s0 ? { ...s0, user: a.id } : s0
             if (!s?.jwt) {
               results.push({ account: a.id, outcome: "skipped", note: "no ZCode sign-in on this account" })
               continue
