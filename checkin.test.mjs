@@ -663,3 +663,16 @@ test("the day's answers end with the Beijing day: a plan still listed tomorrow i
     setSystemTime()
   }
 })
+
+// the sign-in's computer, when its state carries one: the marketing touch
+// asks as it
+test("the marketing touch names the sign-in's computer", async () => {
+  for (const [language, asked] of [["en-GB", "en-US"], ["zh-CN", "zh-CN"]]) {
+    const calls = serve(() => json(PREVIEW_NONE))
+    const computer = { platform: "darwin", arch: "arm64", osVersion: "24.6.0", language, timezone: "Asia/Shanghai" }
+    await checkin(oauth({ site: "zai", jwt: TOKEN, device: DEVICE, computer }))
+    const t = calls.find((c) => c.url.pathname === TOUCH)
+    expect(t.headers["X-Platform"]).toBe("darwin-arm64")
+    expect(t.headers["X-Client-Language"]).toBe(asked)
+  }
+})

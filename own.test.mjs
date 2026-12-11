@@ -65,6 +65,16 @@ test("the sign-in takes ZCode's account and key, and follows ZCode after", async
   expect(_internal.stateOf(auth)).toMatchObject({ key: "", token: "tok-team", org: "org1", project: "p1", jwt: "j2" })
 })
 
+test("the computer the sign-in's state names survives following ZCode", async () => {
+  zcodeHas({ [KEY]: "id1.secret1", zcodejwttoken: "Bearer j1", "oauth:zai:user_info": JSON.stringify({ email: "ada@phone.local" }) })
+  const hooks = await ZCodeAuthPlugin({ client: {} })
+  const m = hooks.auth.methods.find((x) => x.label === "ZCode app's sign-in")
+  const got = await (await m.authorize()).callback()
+  const computer = { platform: "darwin", arch: "arm64", osVersion: "24.6.0", language: "ja-JP", timezone: "Asia/Tokyo" }
+  const auth = { ...got, type: "oauth", refresh: JSON.stringify({ ...JSON.parse(got.refresh), computer }) }
+  expect(_internal.stateOf(auth)).toMatchObject({ computer, key: "id1.secret1", jwt: "j1" })
+})
+
 test("with ZCode signed out, the sign-in says so", async () => {
   zcodeHas({})
   const hooks = await ZCodeAuthPlugin({ client: {} })

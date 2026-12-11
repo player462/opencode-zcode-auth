@@ -7,13 +7,14 @@ import { afterEach, beforeAll, expect, test } from "bun:test"
 import { homedir, tmpdir } from "node:os"
 import { realpathSync } from "node:fs"
 
-let ZCodeAuthPlugin
+let ZCodeAuthPlugin, _internal
 beforeAll(async () => {
   if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error("run with HOME=$(mktemp -d) bun test")
-  ;({ ZCodeAuthPlugin } = await import("./index.mjs"))
+  ;({ ZCodeAuthPlugin, _internal } = await import("./index.mjs"))
 })
 const real = globalThis.fetch
-afterEach(() => (globalThis.fetch = real))
+// a key the vendor refused 1113 is held a while (noPlan): not into the next test
+afterEach(() => ((globalThis.fetch = real), _internal.noPlan.clear()))
 
 const jwt = (exp) => ["{}", JSON.stringify({ exp })].map((s) => Buffer.from(s).toString("base64url")).join(".") + ".sig"
 
@@ -60,12 +61,17 @@ test("a key's 1113 says a ZCode gift plan needs ZCode's sign-in", async () => {
   expect(got.error.code).toBe("1113")
   expect(got.error.message).toStartWith("Insufficient balance or no resource package. Please recharge. — this key's account has no GLM Coding Plan;")
   expect(got.error.message).toContain("ZCode app's sign-in")
-  // the code as Z.ai's 401 names its own (error.type), and in BigModel's envelope
+  // the code as Z.ai's 401 names its own (error.type), and in BigModel's
+  // envelope. Each ask is a first one: a key refused 1113 is held after it
+  // (noplan.test.mjs)
+  _internal.noPlan.clear()
   const typed = await send(key, () => Response.json({ error: { type: "1113", message: "no package" } }, { status: 429 }))
   expect((await typed.json()).error.message).toStartWith("no package — this key's account has no GLM Coding Plan;")
+  _internal.noPlan.clear()
   const env = await send(key, () => Response.json({ code: 1113, msg: "余额不足", success: false }, { status: 429 }))
   expect((await env.json()).msg).toStartWith("余额不足 — this key's account has no GLM Coding Plan;")
   // another refusal, and a ZCode sign-in's 1113, go as they came
+  _internal.noPlan.clear()
   const other = await send(key, () => Response.json({ error: { code: "1302", message: "rate" } }, { status: 429 }))
   expect(await other.json()).toEqual({ error: { code: "1302", message: "rate" } })
   const s = { site: "zai", key: "one.secret", jwt: jwt(Math.floor(Date.now() / 1000) + 3600) }
